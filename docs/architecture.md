@@ -1,0 +1,113 @@
+# 系统架构与核心技术设计
+
+本文档阐述 **NekoDesktop** 的模块分层结构、Windows 11 桌面层融合方案、跨进程防死锁与自愈机制，以及 Vulkan 1.4 Core 渲染与低功耗优化原理。
+
+---
+
+## 1. 模块分层总览
+
+引擎严格遵循单向依赖分层设计，核心运行时与渲染器不直接耦合窗口系统，通过纯 C ABI（`include/nekomote/abi.h`）向原生 Win32 壁纸宿主暴露服务：
+
+```mermaid
+flowchart TD
+    Win32Host["adapters/win32 (Windows 11 原生壁纸/桌宠宿主)"]
+    HostVK["src/host_vulkan (Win32 Surface / MAILBOX 交换链 / 可分页显存)"]
+    HostGPU["src/host_gpu (SetupAPI & WDDM LUID 显卡枚举)"]
+    HostSession["src/host_session (WTS 锁屏 / 休眠 / 息屏监听)"]
+    ABI["src/abi (C ABI 封装 WallpaperInstance)"]
+    App["src/application (AssetCatalog / WallpaperController / 原子配置)"]
+    UI["src/ui (DirectWrite 字库 / 自绘圆角侧边栏 / FPS 浮层)"]
+    Audio["src/audio (WASAPI 事件驱动播放 & 口型 RMS)"]
+    RenderVK["src/render_vk (Vulkan 1.4 Core 模型与 UI 渲染器)"]
+    RenderGL["src/render_gl (OpenGL 3.3 Core 备用与参考后端)"]
+    AssetIO["src/asset_io (.nkm 容器 / PNG 裁剪加载 / 内存 FLAC 解码)"]
+    Runtime["src/runtime (贝塞尔网格变形 / 弹簧物理 / 时间轴混合)"]
+    Model["src/model (基础场景与网格数据结构)"]
+
+    Win32Host --> ABI
+    Win32Host --> HostVK
+    Win32Host --> HostGPU
+    Win32Host --> HostSession
+
+    ABI --> App
+    ABI --> UI
+    ABI --> Audio
+    ABI --> RenderVK
+    ABI --> RenderGL
+
+    App --> AssetIO
+    App --> Runtime
+    Audio --> AssetIO
+    RenderVK --> Runtime
+    RenderGL --> Runtime
+    AssetIO --> Model
+    Runtime --> Model
+```
+
+---
+
+## 2. Windows 11 桌面层融合与交互架构
+
+### 2.1 双代桌面窗口挂载（Win11 24H2+ `Progman` & 传统 `WorkerW`）
+
+`adapters/win32/host.cpp` 中的 `try_resolve_desktop_target()` 自动探测当前系统的桌面窗口树结构：
+1. 向 `Progman` 发送 `0x052C`（带 `SMTO_NORMAL | SMTO_ABORTIFHUNG` 超时保护）触发桌面静态壁纸层拆分。
+2. **Windows 11 24H2 / 26H2+ 分层桌面**：`Progman` 带有 `WS_EX_NOREDIRECTIONBITMAP`，且同时直接持有子窗口 `SHELLDLL_DefView`（桌面图标层）与 `WorkerW`（静态壁纸层）。渲染窗口 `hwnd_` 开启 `WS_EX_LAYERED`（调用 `SetLayeredWindowAttributes` 分配独立 DWM 重定向表面供 Vulkan 交换链呈现），作为 `Progman` 子窗口精确插入在 **`SHELLDLL_DefView` 紧后方、`WorkerW` 前方**。
+3. **传统桌面回退（Win10 / Win11 23H2）**：将 `hwnd_` 挂载至顶层 `WorkerW` 兄弟窗口之下。
+
+### 2.2 `24×24` 动态透明输入拦截层（零框选冲突）
+
+为解决桌面壁纸领域常见的“拖拽角色时桌面出现蓝色框选框、连带拖走重合位置的桌面图标”难题，宿主额外创建了一个 `24×24` 像素、`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`（`Alpha = 1/255`，肉眼完全透明）的顶层轻量窗口 `input_hwnd_`：
+
+- **空白桌面区域**：`input_hwnd_` 处于 `SW_HIDE` 隐藏状态，鼠标事件 100% 原生直达 `SysListView32`（框选桌面、拖拽图标零开销、零延迟）。
+- **悬停角色或控制面板**：当光标下方的顶层窗口确认为桌面层，且 `nekomote_wallpaper_hit_test`（带帧级包围盒 `O(1)` 预筛的三角形精确命中检测）返回命中角色或面板时，`input_hwnd_` 跟随光标显现于桌面锚点正上方，独占接收左键点击、长按拖拽与滚轮缩放。
+- **外部框选保护**：若左键最初是在空白桌面按下的（用户正在框选桌面），即使框选途中滑过角色身体，`input_hwnd_` 也保持隐藏绝不中途抢夺焦点。
+
+### 2.3 全局目光跟随与鼠标事件合并
+
+- 通过在隐藏控制窗口 `control_hwnd_` 上注册 `RIDEV_INPUTSINK` 原始鼠标输入（`WM_INPUT`），即使当前前台激活的是浏览器或其他全屏外的普通窗口，角色目光依然平滑跟随全局光标。
+- 针对 1000Hz–8000Hz 电竞鼠标的高频 `WM_INPUT` 洪水，消息回调仅置位 `raw_mouse_dirty_` 脏标记，在帧渲染前与至少 `4 ms` 节流窗口处合并采样一次；拖拽角色或控件期间的 `WM_MOUSEMOVE` 同样合并至帧率定时器到期时处理，确保帧率严格锁定在目标上限。
+
+---
+
+## 3. 跨进程防死锁与 `explorer.exe` 崩溃自愈设计
+
+跨进程挂载在 `explorer.exe`（`Progman`）下的子窗口极易因双向同步消息引发 `AppHangXProcB1`（`0x08000020`）死锁。`NekoDesktop` 从四个层面彻底消除了该隐患：
+
+```mermaid
+sequenceDiagram
+    participant UI as NekoDesktop 主渲染线程 (hwnd_)
+    participant Tray as TrayIconWorker 独立后台线程
+    participant Audio as 后台异步音频回收任务
+    participant Exp as explorer.exe (Progman / Shell_TrayWnd)
+
+    Note over UI,Exp: 挂载阶段：SetParent 后立即 AttachThreadInput(..., FALSE) 解绑输入队列
+    UI->>UI: 异步候选角色 CPU 加载完成 (poll_candidate)
+    UI->>UI: Vulkan 单次批量命令缓冲上传全部新角色纹理
+    UI->>Audio: 移交旧角色 WASAPI 设备异步停流与线程 join
+    UI->>Tray: 无锁/微秒级投递新角色托盘提示文本
+    Tray->>Exp: 独立无窗口线程调用 Shell_NotifyIconW (绝不阻塞主线程)
+    Exp-->>UI: 任意时刻发送桌面子窗口消息均可立即响应返回
+```
+
+1. **独立后台托盘通信线程（`TrayIconWorker`）**：`Shell_NotifyIconW` 内部会向 `Shell_TrayWnd` 发送带 `SMTO_BLOCK` 的同步消息；将其移至不拥有任何窗口的独立后台线程后，主 UI 线程永不等待 `explorer.exe`。
+2. **输入队列与父通知隔离**：`SetParent` 后立即调用 `AttachThreadInput(self_tid, parent_tid, FALSE)` 解绑内核隐式耦合的输入队列，并为 `hwnd_` 设置 `WS_EX_NOPARENTNOTIFY`、`SWP_NOSENDCHANGING` 及 `WM_NCHITTEST -> HTTRANSPARENT`。
+3. **切换角色主线程去阻塞**：旧角色 `WASAPI` 音频线程停流销毁移交 `std::async` 后台回收；新角色全部纹理合并为单次 Vulkan 围栏提交；配置原子替换移除同步硬件磁盘缓存刷写。
+4. **`explorer.exe` 重启无损表面自愈**：监听 `TaskbarCreated` 与桌面窗口存活状态。当 `explorer.exe` 重启时，保留已加载的 Vulkan 设备与角色实例不销毁，每 `500 ms` 无阻塞探测直至新 `Progman` 下的 **`SHELLDLL_DefView` 创建完毕**后再重建窗口并调用 `vk_host_c_replace_surface` 无损替换交换链表面；同时每秒校验一次 `Progman` 子窗口 Z 序，防止系统切换主题时 `WorkerW` 上浮遮挡动态壁纸。
+
+---
+
+## 4. Vulkan 1.4 Core 渲染管线与能效优化
+
+### 4.1 纯 Vulkan 1.4 Core 特性链
+- **Dynamic Rendering**：全部离屏角色合成、5-bit 线性过滤蒙版通道与最终目标呈现均直接通过 `vkCmdBeginRendering` 在 `VkImageView` 上执行，零 `VkRenderPass` / `VkFramebuffer` 对象开销。
+- **Push Descriptors**：每条绘制命令通过 `vkCmdPushDescriptorSet` 直接推送图集与蒙版采样器，零描述符池分配。
+- **Synchronization2**：统一使用 `VkImageMemoryBarrier2`、`VkMemoryBarrier2` 与 `vkQueueSubmit2` 管理跨通道读写依赖。
+- **包围盒精确裁剪**：在 CPU 准备阶段通过连续顶点区间（`VertexSpan`）快速计算角色与 UI 脏区域包围盒，缩小 `renderArea` 与 `scissor`，大幅降低 2K/4K 高分屏下的透明像素填充带宽。
+
+### 4.2 全屏遮挡自动暂停、可分页显存与内存压缩
+- **智能遮挡暂停**：结合 `SetWinEventHook`（监听窗口最大化、最小化起始 `EVENT_SYSTEM_MINIMIZESTART`、位置与挂起变化）、`DWMWA_CLOAKED`（排除虚拟桌面或后台 UWP 挂起窗口）与 `SHQueryUserNotificationState`（识别独占全屏 D3D/Vulkan 游戏），并白名单排除任务栏托盘菜单与系统飞出层。一旦目标屏幕被完全遮挡：
+  1. 立即暂停动画推进、GPU 渲染与 `WASAPI` 音频流（CPU / GPU 占用归零）；
+  2. 调用 `vkSetDeviceMemoryPriorityEXT` 将 Vulkan 设备本地显存优先级由 `0.75` 下调至 `0.10`，允许前台大型游戏无感换出壁纸显存；
+  3. 开启主线程 Windows 11 `EcoQoS`（`ThreadPowerThrottling`）能效模式；当遮挡窗口最小化或切回桌面瞬间立即恢复。
+- **按需内存 FLAC 语音解码**：角色加载阶段仅预计算口型同步 RMS 包络并保留原始内存 FLAC 压缩字节流，立即释放数十 MB 的未压缩 `float` PCM 数组；仅当触发点击/待机语音时由 `WASAPI` 工作线程在内存中实时解码当前单条语音，播放完毕立即释放。

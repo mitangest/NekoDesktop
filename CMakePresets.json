@@ -1,0 +1,89 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+    "configurePresets": [
+        {
+            "name": "win32-base",
+            "hidden": true,
+            "generator": "MinGW Makefiles",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "cacheVariables": {
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "NEKOMOTE_WERROR": "ON",
+                "NEKOMOTE_BUILD_WIN32": "ON",
+                "NEKOMOTE_BUILD_ABI": "ON",
+                "NEKOMOTE_BUILD_VULKAN": "ON"
+            }
+        },
+        {
+            "name": "win32-release",
+            "inherits": "win32-base",
+            "displayName": "Windows 11 本机原生优化发布版 (AVX2 + LTO + Strip)",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON",
+                "NEKOMOTE_NATIVE_CPU": "ON",
+                "NEKOMOTE_BUILD_PREVIEW": "OFF",
+                "NEKOMOTE_BUILD_PLAYER": "OFF",
+                "NEKOMOTE_BUILD_TESTS": "OFF",
+                "NEKOMOTE_BUILD_TOOLS": "OFF"
+            }
+        },
+        {
+            "name": "win32-portable",
+            "inherits": "win32-base",
+            "displayName": "Windows 11 跨机器便携发布版 (x86-64-v3 AVX2 + LTO + 工具集)",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON",
+                "NEKOMOTE_PORTABLE_AVX2": "ON",
+                "NEKOMOTE_BUILD_PREVIEW": "OFF",
+                "NEKOMOTE_BUILD_PLAYER": "OFF",
+                "NEKOMOTE_BUILD_TESTS": "OFF",
+                "NEKOMOTE_BUILD_TOOLS": "ON"
+            }
+        },
+        {
+            "name": "win32-dev",
+            "inherits": "win32-base",
+            "displayName": "Windows 11 开发调试与全量测试套件 (Debug + Vulkan 1.4 + OpenGL)",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "NEKOMOTE_BUILD_PREVIEW": "ON",
+                "NEKOMOTE_BUILD_PLAYER": "ON",
+                "NEKOMOTE_BUILD_TESTS": "ON",
+                "NEKOMOTE_BUILD_TOOLS": "ON"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "win32-release",
+            "configurePreset": "win32-release",
+            "jobs": 16
+        },
+        {
+            "name": "win32-portable",
+            "configurePreset": "win32-portable",
+            "jobs": 16
+        },
+        {
+            "name": "win32-dev",
+            "configurePreset": "win32-dev",
+            "jobs": 16
+        }
+    ],
+    "testPresets": [
+        {
+            "name": "win32-dev",
+            "configurePreset": "win32-dev",
+            "output": { "outputOnFailure": true },
+            "execution": { "noTestsAction": "error", "stopOnFailure": false, "jobs": 1 }
+        }
+    ]
+}

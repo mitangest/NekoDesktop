@@ -1,0 +1,6 @@
+add_library(nekomote_host_session STATIC monitor_win32.cpp)
+set_target_properties(nekomote_host_session PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(nekomote::host_session ALIAS nekomote_host_session)
+target_include_directories(nekomote_host_session PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(nekomote_host_session PRIVATE wtsapi32 user32 nekomote_warnings)
+target_compile_features(nekomote_host_session PRIVATE cxx_std_20)

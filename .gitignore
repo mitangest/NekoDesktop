@@ -1,0 +1,36 @@
+# 构建产物目录与 CMake 缓存
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+cmake_install.cmake
+Makefile
+
+# 外置资源与本地运行配置（单独打包维护，不纳入代码仓库）
+assets/
+config/
+
+# IDE 与系统临时文件
+.vscode/
+.idea/
+.clangd/
+.cache/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# 编译与调试产物
+*.exe
+*.dll
+*.pdb
+*.obj
+*.o
+*.a
+*.lib
+
+# Python 与 Node 辅助脚本缓存
+__pycache__/
+*.pyc
+node_modules/

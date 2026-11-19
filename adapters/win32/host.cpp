@@ -1,0 +1,2985 @@
+#include "host.hpp"
+
+#include <nekomote/abi.h>
+#include <nekomote/host_gpu/gpu.hpp>
+#include <nekomote/host_session/monitor.hpp>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dwmapi.h>
+#include <GL/gl.h>
+#include <shellapi.h>
+
+#if defined(NEKOMOTE_HAS_VULKAN)
+#include <nekomote/host_vulkan/host.h>
+#endif
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace nekomote::win32
+{
+namespace
+{
+using Clock = std::chrono::steady_clock;
+std::atomic<bool> g_stop_requested{false};
+
+constexpr wchar_t kRenderWindowClass[] = L"NekoMoteWin32WallpaperWindow";
+constexpr wchar_t kControlWindowClass[] = L"NekoMoteWin32ControlWindow";
+constexpr wchar_t kInputShieldClass[] = L"NekoMoteWin32InputShieldWindow";
+constexpr wchar_t kSingleInstanceMutex[] = L"Local\\NekoMoteWin32SingleInstance";
+constexpr UINT kTrayCallbackMessage = WM_APP + 0x42;
+constexpr UINT kOpenPanelMessage = WM_APP + 0x43;
+constexpr UINT kTrayIconId = 1;
+constexpr UINT_PTR kModalRenderTimerId = 0x4E4B;
+
+// 系统托盘菜单命令 ID。
+enum TrayCommand : UINT
+{
+    kCmdTogglePanel = 1001,
+    kCmdTogglePause = 1002,
+    kCmdToggleMute = 1003,
+    kCmdNextCharacter = 1004,
+    kCmdNextBackground = 1005,
+    kCmdClearBackground = 1006,
+    kCmdFit = 1007,
+    kCmdReset = 1008,
+    kCmdExit = 1009,
+    kCmdCharacterBase = 2000,
+    kCmdBackgroundBase = 4000,
+    kCmdOutputBase = 6000,
+    kCmdGpuAuto = 7000,
+    kCmdGpuBase = 7001,
+};
+
+// WGL extension constants and function typedefs for OpenGL 3.3 core fallback.
+constexpr int kWglContextMajorVersionArb = 0x2091;
+constexpr int kWglContextMinorVersionArb = 0x2092;
+constexpr int kWglContextProfileMaskArb = 0x9126;
+constexpr int kWglContextCoreProfileBitArb = 0x00000001;
+using PfnWglCreateContextAttribsARB = HGLRC(WINAPI*)(HDC, HGLRC, const int*);
+
+#ifndef WS_EX_NOREDIRECTIONBITMAP
+#define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
+#endif
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#ifndef DWMWA_EXTENDED_FRAME_BOUNDS
+#define DWMWA_EXTENDED_FRAME_BOUNDS 9
+#endif
+#ifndef DWMWA_CLOAKED
+#define DWMWA_CLOAKED 14
+#endif
+#ifndef EVENT_OBJECT_CLOAKED
+#define EVENT_OBJECT_CLOAKED 0x8017
+#endif
+#ifndef EVENT_OBJECT_UNCLOAKED
+#define EVENT_OBJECT_UNCLOAKED 0x8018
+#endif
+
+void check(nekomote_error result, const char* operation)
+{
+    if (result != NEKOMOTE_OK)
+    {
+        const char* detail = nekomote_error_message();
+        throw std::runtime_error(std::string(operation) + ": " + (detail ? detail : "ABI error"));
+    }
+}
+
+uint64_t timestamp_ms() noexcept
+{
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
+            .count());
+}
+
+std::wstring utf8_to_wide(std::string_view text)
+{
+    if (text.empty())
+        return {};
+    const int needed = ::MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                             nullptr, 0);
+    if (needed <= 0)
+        return {};
+    std::wstring wide(static_cast<std::size_t>(needed), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(),
+                          needed);
+    return wide;
+}
+
+std::string wide_to_utf8(const wchar_t* wide)
+{
+    if (!wide || !*wide)
+        return {};
+    const int len = static_cast<int>(std::wcslen(wide));
+    const int needed =
+        ::WideCharToMultiByte(CP_UTF8, 0, wide, len, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0)
+        return {};
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, wide, len, out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+HMODULE g_opengl32_module = nullptr;
+
+nekomote_gl_proc load_gl(const char* name)
+{
+    if (!name)
+        return nullptr;
+    PROC proc = ::wglGetProcAddress(name);
+    const auto addr = reinterpret_cast<std::intptr_t>(proc);
+    if (addr != 0 && addr != 1 && addr != 2 && addr != 3 && addr != -1)
+        return reinterpret_cast<nekomote_gl_proc>(reinterpret_cast<void*>(proc));
+    if (!g_opengl32_module)
+        g_opengl32_module = ::GetModuleHandleW(L"opengl32.dll");
+    if (!g_opengl32_module)
+        return nullptr;
+    return reinterpret_cast<nekomote_gl_proc>(
+        reinterpret_cast<void*>(::GetProcAddress(g_opengl32_module, name)));
+}
+
+struct OutputInfo
+{
+    std::string name;
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    bool primary = false;
+};
+
+BOOL CALLBACK enum_monitors_proc(HMONITOR monitor, HDC, LPRECT, LPARAM userdata)
+{
+    auto* list = reinterpret_cast<std::vector<OutputInfo>*>(userdata);
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!::GetMonitorInfoW(monitor, &info))
+        return TRUE;
+    const int w = static_cast<int>(info.rcMonitor.right - info.rcMonitor.left);
+    const int h = static_cast<int>(info.rcMonitor.bottom - info.rcMonitor.top);
+    if (w <= 0 || h <= 0)
+        return TRUE;
+    OutputInfo out;
+    out.name = wide_to_utf8(info.szDevice);
+    out.x = static_cast<int>(info.rcMonitor.left);
+    out.y = static_cast<int>(info.rcMonitor.top);
+    out.width = w;
+    out.height = h;
+    out.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    list->push_back(std::move(out));
+    return TRUE;
+}
+
+std::vector<OutputInfo> query_outputs()
+{
+    std::vector<OutputInfo> result;
+    ::EnumDisplayMonitors(nullptr, nullptr, enum_monitors_proc, reinterpret_cast<LPARAM>(&result));
+    return result;
+}
+
+// 生成紧凑易读的显示器与显卡菜单标签，适配 264px 宽度的侧边设置面板。
+std::string format_output_label(const OutputInfo& out)
+{
+    std::string short_name = out.name;
+    constexpr std::string_view prefix = "\\\\.\\";
+    if (short_name.rfind(prefix, 0) == 0)
+        short_name.erase(0, prefix.size());
+    return short_name + " (" + std::to_string(out.width) + "x" + std::to_string(out.height) + ")";
+}
+
+std::string format_gpu_label(const nekomote::host_gpu::Device& dev)
+{
+    std::string label = dev.name.empty() ? dev.selector : dev.name;
+    for (std::string_view token :
+         {"NVIDIA GeForce ", "NVIDIA ", "(TM)", "(R)", " Graphics", " GPU"})
+    {
+        for (;;)
+        {
+            const auto pos = label.find(token);
+            if (pos == std::string::npos)
+                break;
+            label.erase(pos, token.size());
+        }
+    }
+    while (!label.empty() && label.back() == ' ')
+        label.pop_back();
+    if (label.empty())
+        label = dev.selector;
+    if (label.size() > 24)
+        label.resize(24);
+    return label;
+}
+
+// Desktop window hierarchy discovery supporting both Windows 11 24H2/26H2+
+// (layered Progman with WS_EX_NOREDIRECTIONBITMAP owning SHELLDLL_DefView and
+// WorkerW as direct children) and Windows 10 / 11 23H2 (top-level WorkerW).
+struct DesktopHostTarget
+{
+    HWND progman = nullptr;
+    HWND parent_hwnd = nullptr;
+    HWND def_view = nullptr;
+    HWND insert_after = HWND_BOTTOM;
+    bool layered_progman = false;
+};
+
+struct ProgmanChildrenScan
+{
+    HWND def_view = nullptr;
+    HWND worker_w = nullptr;
+};
+
+BOOL CALLBACK scan_progman_children(HWND hwnd, LPARAM param)
+{
+    auto* scan = reinterpret_cast<ProgmanChildrenScan*>(param);
+    wchar_t cls[64]{};
+    if (::GetClassNameW(hwnd, cls, 64) <= 0)
+        return TRUE;
+    if (std::wcscmp(cls, L"SHELLDLL_DefView") == 0)
+        scan->def_view = hwnd;
+    else if (std::wcscmp(cls, L"WorkerW") == 0)
+        scan->worker_w = hwnd;
+    return TRUE;
+}
+
+struct LegacyWorkerScan
+{
+    HWND def_view = nullptr;
+    HWND worker_w = nullptr;
+};
+
+BOOL CALLBACK scan_legacy_worker(HWND top, LPARAM param)
+{
+    auto* scan = reinterpret_cast<LegacyWorkerScan*>(param);
+    HWND def_view = ::FindWindowExW(top, nullptr, L"SHELLDLL_DefView", nullptr);
+    if (def_view != nullptr)
+    {
+        scan->def_view = def_view;
+        scan->worker_w = ::FindWindowExW(nullptr, top, L"WorkerW", nullptr);
+        if (scan->worker_w != nullptr)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+bool try_resolve_desktop_target(DesktopHostTarget& target) noexcept
+{
+    target = DesktopHostTarget{};
+    target.progman = ::FindWindowW(L"Progman", nullptr);
+    if (!target.progman || !::IsWindow(target.progman))
+        return false;
+
+    DWORD_PTR msg_result = 0;
+    if (!::SendMessageTimeoutW(target.progman, 0x052C, 0xD, 0x1, SMTO_NORMAL | SMTO_ABORTIFHUNG,
+                               500, &msg_result))
+    {
+        if (::GetLastError() == ERROR_TIMEOUT)
+            return false;
+    }
+
+    const LONG_PTR progman_ex = ::GetWindowLongPtrW(target.progman, GWL_EXSTYLE);
+    ProgmanChildrenScan children{};
+    ::EnumChildWindows(target.progman, scan_progman_children, reinterpret_cast<LPARAM>(&children));
+
+    // Windows 11 24H2 / 26H2+ 架构：SHELLDLL_DefView 与 WorkerW 均为 Progman 直接子窗口。
+    // Explorer 重启初期会先创建空 Progman，随后再创建 SHELLDLL_DefView 与 WorkerW；必须等待
+    // SHELLDLL_DefView 就绪后再挂载，避免壁纸窗口被后创建的静态壁纸层 WorkerW 遮盖。
+    if ((progman_ex & WS_EX_NOREDIRECTIONBITMAP) != 0 ||
+        (children.def_view != nullptr && children.worker_w != nullptr))
+    {
+        if (!children.def_view || !::IsWindow(children.def_view))
+            return false;
+        target.parent_hwnd = target.progman;
+        target.def_view = children.def_view;
+        target.insert_after = children.def_view;
+        target.layered_progman = true;
+        return true;
+    }
+
+    // Windows 10 / Windows 11 <= 23H2 架构：顶层 WorkerW 兄弟窗口。
+    LegacyWorkerScan legacy{};
+    ::EnumWindows(scan_legacy_worker, reinterpret_cast<LPARAM>(&legacy));
+    if (legacy.worker_w != nullptr && legacy.def_view != nullptr &&
+        ::IsWindow(legacy.worker_w) && ::IsWindow(legacy.def_view))
+    {
+        target.parent_hwnd = legacy.worker_w;
+        target.def_view = legacy.def_view;
+        target.insert_after = HWND_TOP;
+        target.layered_progman = false;
+        return true;
+    }
+
+    if (children.def_view != nullptr && ::IsWindow(children.def_view))
+    {
+        target.parent_hwnd = target.progman;
+        target.def_view = children.def_view;
+        target.insert_after = children.def_view;
+        target.layered_progman = true;
+        return true;
+    }
+    return false;
+}
+
+DesktopHostTarget resolve_desktop_target()
+{
+    DesktopHostTarget target;
+    // 开机自启或 Explorer 刚重启时桌面壳层可能尚未完成初始化，轮询等待最多约 3 秒。
+    for (int attempt = 0; attempt < 20; ++attempt)
+    {
+        if (try_resolve_desktop_target(target))
+            return target;
+        if (g_stop_requested.load(std::memory_order_acquire))
+            break;
+        ::Sleep(150);
+    }
+    if (!::FindWindowW(L"Progman", nullptr))
+        throw std::runtime_error(
+            "未检测到 Windows 资源管理器桌面窗口 (Progman)，请在正常交互式桌面会话中启动");
+    throw std::runtime_error("cannot resolve Windows desktop WorkerW/SHELLDLL_DefView layer");
+}
+
+// 专用后台托盘通信线程：Shell_NotifyIconW 内部会向 explorer.exe (Shell_TrayWnd) 发送带 SMTO_BLOCK 的
+// 同步跨进程消息；若在挂载为 Progman 子窗口的主 UI 线程直接调用，当 explorer.exe 同时向壁纸子窗口发送同步消息时
+// 将触发双向等待死锁 (AppHangXProcB1 0x08000020)。将全部托盘 IPC 移至独立无窗口线程可彻底阻断死锁环。
+class TrayIconWorker
+{
+  public:
+    TrayIconWorker() = default;
+    ~TrayIconWorker()
+    {
+        shutdown();
+    }
+    TrayIconWorker(const TrayIconWorker&) = delete;
+    TrayIconWorker& operator=(const TrayIconWorker&) = delete;
+
+    void start(HWND notify_hwnd, HICON icon, std::wstring initial_tip)
+    {
+        if (!notify_hwnd)
+            return;
+        bool need_spawn = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_)
+                return;
+            notify_hwnd_ = notify_hwnd;
+            icon_ = icon;
+            desired_tip_ = std::move(initial_tip);
+            desired_present_ = true;
+            force_readd_ = true;
+            dirty_ = true;
+            if (!started_)
+            {
+                started_ = true;
+                need_spawn = true;
+            }
+        }
+        if (need_spawn)
+            worker_ = std::thread(&TrayIconWorker::thread_main, this);
+        cv_.notify_one();
+    }
+
+    void update_tip(std::wstring tip)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!started_ || stopping_ || !desired_present_)
+                return;
+            if (!force_readd_ && desired_tip_ == tip)
+                return;
+            desired_tip_ = std::move(tip);
+            dirty_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    void request_readd() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!started_ || stopping_ || !desired_present_)
+                return;
+            force_readd_ = true;
+            dirty_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    void shutdown() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!started_)
+                return;
+            desired_present_ = false;
+            stopping_ = true;
+            dirty_ = true;
+        }
+        cv_.notify_one();
+        if (worker_.joinable())
+            worker_.join();
+        std::lock_guard<std::mutex> lock(mutex_);
+        started_ = false;
+        stopping_ = false;
+    }
+
+  private:
+    void thread_main() noexcept
+    {
+        bool added = false;
+        unsigned add_failures = 0;
+        for (;;)
+        {
+            HWND hwnd = nullptr;
+            HICON icon = nullptr;
+            std::wstring tip;
+            bool want_present = false;
+            bool force_readd = false;
+            bool stopping = false;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (add_failures > 0 && desired_present_ && !stopping_ && !dirty_)
+                {
+                    cv_.wait_for(lock, std::chrono::milliseconds(500),
+                                 [this] { return dirty_ || stopping_; });
+                }
+                else
+                {
+                    cv_.wait(lock, [this] { return dirty_ || stopping_; });
+                }
+                hwnd = notify_hwnd_;
+                icon = icon_;
+                tip = desired_tip_;
+                want_present = desired_present_;
+                force_readd = force_readd_;
+                stopping = stopping_;
+                dirty_ = false;
+                force_readd_ = false;
+            }
+
+            if (!want_present)
+            {
+                if (added && hwnd && ::IsWindow(hwnd))
+                {
+                    NOTIFYICONDATAW nid{};
+                    nid.cbSize = sizeof(nid);
+                    nid.hWnd = hwnd;
+                    nid.uID = kTrayIconId;
+                    (void)::Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
+                added = false;
+                add_failures = 0;
+                if (stopping)
+                    break;
+                continue;
+            }
+
+            if (!hwnd || !::IsWindow(hwnd))
+            {
+                if (stopping)
+                    break;
+                continue;
+            }
+
+            if (force_readd)
+                added = false;
+
+            if (!added)
+            {
+                NOTIFYICONDATAW nid{};
+                nid.cbSize = sizeof(nid);
+                nid.hWnd = hwnd;
+                nid.uID = kTrayIconId;
+                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.uCallbackMessage = kTrayCallbackMessage;
+                nid.hIcon = icon;
+                std::wcsncpy(nid.szTip, tip.c_str(), 127);
+                nid.szTip[127] = L'\0';
+                if (::Shell_NotifyIconW(NIM_ADD, &nid))
+                {
+                    added = true;
+                    add_failures = 0;
+                }
+                else if (++add_failures > 10)
+                {
+                    add_failures = 0;
+                }
+            }
+            else
+            {
+                NOTIFYICONDATAW nid{};
+                nid.cbSize = sizeof(nid);
+                nid.hWnd = hwnd;
+                nid.uID = kTrayIconId;
+                nid.uFlags = NIF_TIP;
+                std::wcsncpy(nid.szTip, tip.c_str(), 127);
+                nid.szTip[127] = L'\0';
+                if (!::Shell_NotifyIconW(NIM_MODIFY, &nid))
+                {
+                    added = false;
+                    add_failures = 1;
+                }
+            }
+
+            if (stopping)
+                break;
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    HWND notify_hwnd_ = nullptr;
+    HICON icon_ = nullptr;
+    std::wstring desired_tip_;
+    bool started_ = false;
+    bool stopping_ = false;
+    bool desired_present_ = false;
+    bool force_readd_ = false;
+    bool dirty_ = false;
+};
+
+bool is_desktop_surface_window(HWND hwnd, HWND our_hwnd, HWND our_shield) noexcept
+{
+    if (!hwnd)
+        return false;
+    if (hwnd == our_hwnd || (our_shield && hwnd == our_shield))
+        return true;
+    wchar_t cls[64]{};
+    if (::GetClassNameW(hwnd, cls, 64) <= 0)
+        return false;
+    if (std::wcscmp(cls, L"Progman") == 0 || std::wcscmp(cls, L"WorkerW") == 0 ||
+        std::wcscmp(cls, L"SHELLDLL_DefView") == 0)
+        return true;
+    if (std::wcscmp(cls, L"SysListView32") == 0)
+    {
+        HWND parent = ::GetParent(hwnd);
+        if (parent && ::GetClassNameW(parent, cls, 64) > 0 &&
+            std::wcscmp(cls, L"SHELLDLL_DefView") == 0)
+            return true;
+    }
+    return false;
+}
+
+HICON create_tray_hicon(const std::string& assets_dir)
+{
+    if (!assets_dir.empty())
+    {
+        const auto png_path =
+            (std::filesystem::path(assets_dir) / "icons" / "toggle.png").string();
+        if (nekomote_image* img = nekomote_image_load_png(png_path.c_str()))
+        {
+            const int w = nekomote_image_width(img);
+            const int h = nekomote_image_height(img);
+            const uint8_t* rgba = nekomote_image_pixels(img);
+            HICON custom_icon = nullptr;
+            if (w > 0 && h > 0 && rgba != nullptr)
+            {
+                BITMAPV5HEADER bi{};
+                bi.bV5Size = sizeof(bi);
+                bi.bV5Width = w;
+                bi.bV5Height = -h; // top-down DIB
+                bi.bV5Planes = 1;
+                bi.bV5BitCount = 32;
+                bi.bV5Compression = BI_BITFIELDS;
+                bi.bV5RedMask = 0x00FF0000;
+                bi.bV5GreenMask = 0x0000FF00;
+                bi.bV5BlueMask = 0x000000FF;
+                bi.bV5AlphaMask = 0xFF000000;
+
+                void* bits = nullptr;
+                HDC screen_dc = ::GetDC(nullptr);
+                HBITMAP color_bmp = ::CreateDIBSection(
+                    screen_dc, reinterpret_cast<const BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits,
+                    nullptr, 0);
+                ::ReleaseDC(nullptr, screen_dc);
+                if (color_bmp && bits)
+                {
+                    auto* dst = static_cast<uint8_t*>(bits);
+                    const std::size_t pixels =
+                        static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+                    for (std::size_t i = 0; i < pixels; ++i)
+                    {
+                        dst[i * 4 + 0] = rgba[i * 4 + 2]; // B
+                        dst[i * 4 + 1] = rgba[i * 4 + 1]; // G
+                        dst[i * 4 + 2] = rgba[i * 4 + 0]; // R
+                        dst[i * 4 + 3] = rgba[i * 4 + 3]; // A
+                    }
+                    HBITMAP mask_bmp = ::CreateBitmap(w, h, 1, 1, nullptr);
+                    ICONINFO ii{};
+                    ii.fIcon = TRUE;
+                    ii.hbmMask = mask_bmp;
+                    ii.hbmColor = color_bmp;
+                    custom_icon = ::CreateIconIndirect(&ii);
+                    if (mask_bmp)
+                        ::DeleteObject(mask_bmp);
+                    ::DeleteObject(color_bmp);
+                }
+            }
+            nekomote_image_destroy(img);
+            if (custom_icon)
+                return custom_icon;
+        }
+    }
+    if (HICON res_icon = static_cast<HICON>(::LoadImageW(
+            ::GetModuleHandleW(nullptr), reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(101)),
+            IMAGE_ICON, 0, 0, LR_DEFAULTSIZE)))
+        return res_icon;
+    return ::LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(32512)));
+}
+
+// 仅在壁纸被遮挡/锁屏暂停期间开启 Windows 11 EcoQoS 线程能效模式，恢复桌面时立即切回正常高性能调度。
+void set_thread_eco_qos(bool enable) noexcept
+{
+    struct PowerThrottlingState
+    {
+        ULONG version;
+        ULONG control_mask;
+        ULONG state_mask;
+    };
+    using PfnSetThreadInformation = BOOL(WINAPI*)(HANDLE, int, void*, DWORD);
+    static const PfnSetThreadInformation fn = []() noexcept -> PfnSetThreadInformation
+    {
+        HMODULE k32 = ::GetModuleHandleW(L"kernel32.dll");
+        if (!k32)
+            return nullptr;
+        FARPROC raw = ::GetProcAddress(k32, "SetThreadInformation");
+        PfnSetThreadInformation resolved = nullptr;
+        if (raw)
+            std::memcpy(&resolved, &raw, sizeof(resolved));
+        return resolved;
+    }();
+    if (!fn)
+        return;
+    constexpr int kThreadPowerThrottling = 4;
+    constexpr ULONG kPowerThrottlingCurrentVersion = 1u;
+    constexpr ULONG kExecutionSpeedMask = 0x1u;
+    PowerThrottlingState state{kPowerThrottlingCurrentVersion, kExecutionSpeedMask,
+                               enable ? kExecutionSpeedMask : 0u};
+    (void)fn(::GetCurrentThread(), kThreadPowerThrottling, &state,
+             static_cast<DWORD>(sizeof(state)));
+}
+
+// 判断窗口是否属于 Windows Shell / 任务栏飞出面板 / 输入法等半透明或局部系统宿主进程。
+bool is_shell_or_tray_host_window(HWND hwnd) noexcept
+{
+    if (!hwnd)
+        return false;
+    DWORD pid = 0;
+    if (!::GetWindowThreadProcessId(hwnd, &pid) || pid == 0 || pid == ::GetCurrentProcessId())
+        return pid == ::GetCurrentProcessId();
+    HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc)
+        return false;
+    wchar_t full_path[MAX_PATH]{};
+    DWORD len = MAX_PATH;
+    const BOOL ok = ::QueryFullProcessImageNameW(proc, 0, full_path, &len);
+    ::CloseHandle(proc);
+    if (!ok || len == 0)
+        return false;
+    const wchar_t* base = full_path;
+    for (DWORD i = 0; i < len; ++i)
+        if (full_path[i] == L'\\' || full_path[i] == L'/')
+            base = full_path + i + 1;
+    for (const wchar_t* shell_exe :
+         {L"explorer.exe", L"shellexperiencehost.exe", L"startmenuexperiencehost.exe",
+          L"searchhost.exe", L"searchapp.exe", L"textinputhost.exe", L"widgets.exe",
+          L"systemsettingsbroker.exe"})
+    {
+        if (::_wcsicmp(base, shell_exe) == 0)
+            return true;
+    }
+    return false;
+}
+
+// 结合 SHQueryUserNotificationState 与前台窗口几何/进程校验，检测真正的独占全屏游戏遮挡，排除任务栏托盘菜单与系统飞出层误判。
+bool is_exclusive_fullscreen_game_on_monitor(HMONITOR target_mon, const RECT& mon_rc) noexcept
+{
+    if (!target_mon)
+        return false;
+    using PfnQueryNotification = HRESULT(WINAPI*)(int*);
+    static const PfnQueryNotification fn = []() noexcept -> PfnQueryNotification
+    {
+        HMODULE sh32 = ::GetModuleHandleW(L"shell32.dll");
+        if (!sh32)
+            sh32 = ::LoadLibraryW(L"shell32.dll");
+        if (!sh32)
+            return nullptr;
+        FARPROC raw = ::GetProcAddress(sh32, "SHQueryUserNotificationState");
+        PfnQueryNotification resolved = nullptr;
+        if (raw)
+            std::memcpy(&resolved, &raw, sizeof(resolved));
+        return resolved;
+    }();
+    if (!fn)
+        return false;
+    constexpr int kQunsRunningD3dFullScreen = 3;
+    int state = 0;
+    if (FAILED(fn(&state)) || state != kQunsRunningD3dFullScreen)
+        return false;
+    HWND fg = ::GetForegroundWindow();
+    if (!fg || !::IsWindowVisible(fg) || ::IsIconic(fg))
+        return false;
+    const LONG_PTR ex = ::GetWindowLongPtrW(fg, GWL_EXSTYLE);
+    if ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0)
+        return false;
+    if (::MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != target_mon)
+        return false;
+    RECT rc{};
+    if (!::GetWindowRect(fg, &rc))
+        return false;
+    if (rc.left > mon_rc.left + 2 || rc.top > mon_rc.top + 2 || rc.right < mon_rc.right - 2 ||
+        rc.bottom < mon_rc.bottom - 2)
+        return false;
+    return !is_shell_or_tray_host_window(fg);
+}
+} // namespace
+
+void request_stop() noexcept
+{
+    g_stop_requested.store(true, std::memory_order_release);
+}
+
+class Host::Impl
+{
+  public:
+    explicit Impl(Options options) : options_(std::move(options)) {}
+
+    ~Impl()
+    {
+        set_thread_eco_qos(false);
+        uninstall_occlusion_hooks();
+        if (active_instance_ == this)
+            active_instance_ = nullptr;
+        if (frame_timer_)
+        {
+            ::CloseHandle(frame_timer_);
+            frame_timer_ = nullptr;
+        }
+        // 先销毁挂载在 Progman 下的渲染窗口与图形资源，解除与 explorer.exe 的跨进程父子关联，
+        // 再安全停止异步托盘线程并销毁控制窗口与图标句柄。
+        recreating_window_ = true;
+        destroy_graphics_and_windows();
+        remove_tray_icon();
+        if (control_hwnd_)
+        {
+            ::DestroyWindow(control_hwnd_);
+            control_hwnd_ = nullptr;
+        }
+        if (custom_tray_icon_)
+        {
+            ::DestroyIcon(custom_tray_icon_);
+            custom_tray_icon_ = nullptr;
+        }
+        if (instance_mutex_)
+        {
+            ::ReleaseMutex(instance_mutex_);
+            ::CloseHandle(instance_mutex_);
+            instance_mutex_ = nullptr;
+        }
+        if (desktop_attached_ && ::IsWindow(desktop_target_.progman))
+        {
+            // 退出进程后刷新 Explorer 静态背景，不修改用户系统壁纸配置。
+            (void)::InvalidateRect(nullptr, nullptr, TRUE);
+            (void)::RedrawWindow(desktop_target_.progman, nullptr, nullptr,
+                                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        }
+    }
+
+    void run();
+
+  private:
+    static Impl* active_instance_;
+    static LRESULT CALLBACK wnd_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp) noexcept;
+    static void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG id_object,
+                                        LONG id_child, DWORD event_thread,
+                                        DWORD event_time) noexcept;
+    LRESULT handle_message(HWND window, UINT msg, WPARAM wp, LPARAM lp) noexcept;
+
+    bool acquire_single_instance();
+    void apply_saved_panel_preferences();
+    void create_control_window();
+    void install_occlusion_hooks() noexcept;
+    void uninstall_occlusion_hooks() noexcept;
+    bool is_output_occluded() const noexcept;
+    void select_initial_output();
+    void create_window(const DesktopHostTarget* pre_resolved = nullptr);
+    void attach_to_desktop(const DesktopHostTarget* pre_resolved = nullptr);
+    void create_input_shield();
+    void destroy_graphics_and_windows() noexcept;
+    void recover_desktop_or_graphics(bool force_full_rebuild) noexcept;
+    void register_raw_input();
+    void initialize_gl();
+#if defined(NEKOMOTE_HAS_VULKAN)
+    void initialize_vulkan();
+#endif
+    void initialize_wallpaper();
+    void sync_host_choices_to_ui();
+    void poll_ui_hardware_requests();
+    void switch_output(const std::string& output_name);
+    void switch_gpu(const std::string& gpu_selector);
+    void setup_tray_icon();
+    void update_tray_tooltip();
+    void remove_tray_icon() noexcept;
+    void show_tray_menu();
+    void execute_tray_command(UINT cmd);
+
+    void handle_raw_mouse(const RAWMOUSE& mouse);
+    void flush_coalesced_pointer();
+    void forward_gaze_position(POINT pt);
+    void update_input_shield(POINT pt);
+    void update_mascot_click_through(double local_x, double local_y);
+    void handle_interactive_pointer_button(HWND source_hwnd, bool pressed);
+    void handle_interactive_wheel(short wheel_delta);
+    void update_output_topology();
+    void refresh_availability();
+    void wake_if_idle() noexcept;
+    void tick_frame_if_due();
+    void render();
+    void capture();
+
+    Options options_;
+    OutputInfo output_{};
+    std::vector<OutputInfo> cached_outputs_;
+    std::vector<nekomote::host_gpu::Device> cached_gpus_;
+    DesktopHostTarget desktop_target_{};
+    HWND control_hwnd_ = nullptr;
+    HWND hwnd_ = nullptr;
+    HWND input_hwnd_ = nullptr;
+    HDC dc_ = nullptr;
+    HGLRC gl_context_ = nullptr;
+#if defined(NEKOMOTE_HAS_VULKAN)
+    VkHostC vk_host_{};
+#endif
+    nekomote_wallpaper* wallpaper_ = nullptr;
+    std::unique_ptr<nekomote::host_session::Monitor> session_monitor_;
+
+    HANDLE instance_mutex_ = nullptr;
+    HANDLE frame_timer_ = nullptr;
+    HWINEVENTHOOK sys_event_hook_ = nullptr;
+    HWINEVENTHOOK obj_event_hook_ = nullptr;
+    HWND minimizing_hwnd_ = nullptr;
+    UINT taskbar_created_msg_ = 0;
+    HICON custom_tray_icon_ = nullptr;
+    TrayIconWorker tray_worker_;
+    bool tray_added_ = false;
+    bool desktop_attached_ = false;
+    bool recreating_window_ = false;
+    bool need_desktop_reattach_ = false;
+    bool closed_ = false;
+    bool output_present_ = false;
+    bool session_unavailable_ = false;
+    bool output_occluded_ = false;
+    bool occlusion_dirty_ = true;
+    bool raw_mouse_dirty_ = false;
+    bool drag_pointer_dirty_ = false;
+    bool modal_menu_open_ = false;
+    bool host_unavailable_ = false;
+    bool idle_wait_ = false;
+    bool pointer_inside_ = false;
+    bool interactive_button_held_ = false;
+    bool input_shield_visible_ = false;
+    bool mascot_transparent_input_ = false;
+    int shield_x_ = -10000;
+    int shield_y_ = -10000;
+    int last_character_index_ = -1;
+    POINT last_polled_cursor_{-32000, -32000};
+
+    int width_ = 0;
+    int height_ = 0;
+    uint64_t rendered_frames_ = 0;
+    Clock::time_point last_frame_{};
+    Clock::time_point next_frame_{};
+    Clock::time_point next_output_retry_{};
+    Clock::time_point next_recovery_attempt_{};
+    Clock::time_point next_occlusion_poll_{};
+    Clock::time_point next_zorder_check_{};
+    Clock::time_point last_pointer_flush_{};
+};
+
+Host::Impl* Host::Impl::active_instance_ = nullptr;
+
+LRESULT CALLBACK Host::Impl::wnd_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp) noexcept
+{
+    if (msg == WM_NCCREATE)
+    {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+        ::SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return TRUE;
+    }
+    auto* self = reinterpret_cast<Impl*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (self)
+        return self->handle_message(window, msg, wp, lp);
+    return ::DefWindowProcW(window, msg, wp, lp);
+}
+
+LRESULT Host::Impl::handle_message(HWND window, UINT msg, WPARAM wp, LPARAM lp) noexcept
+{
+    if (window == input_hwnd_ || (options_.mode == HostMode::mascot && window == hwnd_))
+    {
+        switch (msg)
+        {
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
+            case WM_SETCURSOR:
+                ::SetCursor(
+                    ::LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(32512))));
+                return TRUE;
+            case WM_ERASEBKGND:
+                if (window == input_hwnd_)
+                {
+                    RECT rc{};
+                    ::GetClientRect(window, &rc);
+                    (void)::FillRect(reinterpret_cast<HDC>(wp), &rc,
+                                     static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH)));
+                    return 1;
+                }
+                break;
+            case WM_LBUTTONDOWN:
+                try
+                {
+                    handle_interactive_pointer_button(window, true);
+                }
+                catch (...)
+                {
+                }
+                return 0;
+            case WM_MOUSEMOVE:
+                if (interactive_button_held_)
+                {
+                    // 拖拽控件或角色时仅标记指针脏状态并保持原定帧率节奏，避免高频 WM_MOUSEMOVE 击穿帧率限制拉高占用造成卡顿。
+                    drag_pointer_dirty_ = true;
+                    wake_if_idle();
+                }
+                return 0;
+            case WM_LBUTTONUP:
+                try
+                {
+                    handle_interactive_pointer_button(window, false);
+                }
+                catch (...)
+                {
+                }
+                return 0;
+            case WM_CAPTURECHANGED:
+                if (interactive_button_held_ && reinterpret_cast<HWND>(lp) != window)
+                {
+                    interactive_button_held_ = false;
+                    const bool had_drag_move = drag_pointer_dirty_;
+                    drag_pointer_dirty_ = false;
+                    try
+                    {
+                        POINT pt{};
+                        const bool has_pt = ::GetCursorPos(&pt) != FALSE;
+                        if (had_drag_move && has_pt)
+                            forward_gaze_position(pt);
+                        if (wallpaper_)
+                        {
+                            (void)nekomote_wallpaper_mouse_button(wallpaper_, 0,
+                                                                  NEKOMOTE_MOUSE_RELEASE,
+                                                                  timestamp_ms());
+                        }
+                        if (has_pt)
+                            update_input_shield(pt);
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+                return 0;
+            case WM_MOUSEWHEEL:
+                try
+                {
+                    const auto delta = static_cast<short>((wp >> 16U) & 0xffffU);
+                    handle_interactive_wheel(delta);
+                }
+                catch (...)
+                {
+                }
+                return 0;
+            default:
+                break;
+        }
+    }
+
+    if (options_.mode == HostMode::wallpaper && window == hwnd_)
+    {
+        switch (msg)
+        {
+            case WM_NCHITTEST:
+                return HTTRANSPARENT;
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
+            case WM_ERASEBKGND:
+                return 1;
+            default:
+                break;
+        }
+    }
+
+    if (taskbar_created_msg_ != 0 && msg == taskbar_created_msg_ && window == control_hwnd_)
+    {
+        // Explorer 重启后通过后台托盘线程无阻塞重新注册图标，并在主循环安全重建桌面挂载。
+        if (tray_added_)
+            tray_worker_.request_readd();
+        need_desktop_reattach_ = true;
+        next_frame_ = Clock::now();
+        return 0;
+    }
+
+    switch (msg)
+    {
+        case WM_CLOSE:
+            if (!recreating_window_ && window == control_hwnd_)
+                closed_ = true;
+            return 0;
+        case WM_DESTROY:
+            if (!recreating_window_ && window == control_hwnd_)
+                closed_ = true;
+            return 0;
+        case WM_QUERYENDSESSION:
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wp != FALSE)
+                closed_ = true;
+            return 0;
+        case kOpenPanelMessage:
+            try
+            {
+                if (wallpaper_ && !nekomote_wallpaper_ui_open(wallpaper_))
+                    execute_tray_command(kCmdTogglePanel);
+            }
+            catch (...)
+            {
+            }
+            return 0;
+        case WM_DISPLAYCHANGE:
+        case WM_DPICHANGED:
+            try
+            {
+                update_output_topology();
+                sync_host_choices_to_ui();
+            }
+            catch (...)
+            {
+            }
+            return 0;
+        case WM_INPUT:
+        {
+            if (options_.input != InputMode::interactive || options_.frames != 0 || !wallpaper_ ||
+                host_unavailable_)
+                break;
+            UINT size = 0;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+            auto raw_handle = reinterpret_cast<HRAWINPUT>(lp);
+#pragma GCC diagnostic pop
+            if (::GetRawInputData(raw_handle, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) ==
+                    0 &&
+                size > 0 && size <= 256)
+            {
+                alignas(RAWINPUT) std::array<std::uint8_t, 256> buffer{};
+                if (::GetRawInputData(raw_handle, RID_INPUT, buffer.data(), &size,
+                                      sizeof(RAWINPUTHEADER)) == size)
+                {
+                    const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer.data());
+                    if (raw->header.dwType == RIM_TYPEMOUSE)
+                    {
+                        try
+                        {
+                            handle_raw_mouse(raw->data.mouse);
+                        }
+                        catch (...)
+                        {
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case WM_TIMER:
+            if (wp == kModalRenderTimerId && modal_menu_open_ && !recreating_window_ && !closed_)
+            {
+                try
+                {
+                    refresh_availability();
+                    tick_frame_if_due();
+                }
+                catch (...)
+                {
+                }
+                return 0;
+            }
+            break;
+        case kTrayCallbackMessage:
+        {
+            const UINT event = LOWORD(lp);
+            if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU)
+            {
+                show_tray_menu();
+                return 0;
+            }
+            if (event == WM_LBUTTONUP)
+            {
+                execute_tray_command(kCmdTogglePanel);
+                return 0;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return ::DefWindowProcW(window, msg, wp, lp);
+}
+
+bool Host::Impl::acquire_single_instance()
+{
+    if (options_.list_outputs || options_.frames != 0 || !options_.capture.empty())
+        return true;
+    instance_mutex_ = ::CreateMutexW(nullptr, FALSE, kSingleInstanceMutex);
+    if (!instance_mutex_)
+        return true;
+    if (::GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        ::CloseHandle(instance_mutex_);
+        instance_mutex_ = nullptr;
+        if (HWND existing = ::FindWindowW(kControlWindowClass, L"NekoMoteControl"))
+            (void)::PostMessageW(existing, kOpenPanelMessage, 0, 0);
+        std::fputs("[win32] another NekoMote wallpaper instance is already running; "
+                   "activating its control panel\n",
+                   stderr);
+        return false;
+    }
+    return true;
+}
+
+void Host::Impl::apply_saved_panel_preferences()
+{
+    if (options_.list_outputs || options_.frames != 0 || options_.assets.empty())
+        return;
+    char pref_out[256]{};
+    char pref_gpu[64]{};
+    const std::string state_str = options_.state.string();
+    if (nekomote_read_panel_host_preferences(state_str.empty() ? nullptr : state_str.c_str(),
+                                             pref_out, sizeof(pref_out), pref_gpu,
+                                             sizeof(pref_gpu)) != NEKOMOTE_OK)
+        return;
+
+    if (!options_.output_explicit && pref_out[0] != '\0')
+    {
+        const auto outs = query_outputs();
+        if (std::any_of(outs.begin(), outs.end(),
+                        [&](const OutputInfo& item) { return item.name == pref_out; }))
+            options_.output = pref_out;
+    }
+    if (!options_.gpu_explicit && pref_gpu[0] != '\0')
+    {
+        try
+        {
+            const auto normalized = nekomote::host_gpu::normalize_selector(pref_gpu);
+            const auto gpus = nekomote::host_gpu::discover();
+            if (std::any_of(gpus.begin(), gpus.end(),
+                            [&](const nekomote::host_gpu::Device& d)
+                            { return d.selector == normalized; }))
+                options_.gpu = normalized;
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+void Host::Impl::create_control_window()
+{
+    taskbar_created_msg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &Impl::wnd_proc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.hIcon = ::LoadIconW(wc.hInstance, reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(101)));
+    wc.hIconSm = wc.hIcon;
+    wc.lpszClassName = kControlWindowClass;
+    (void)::RegisterClassExW(&wc);
+
+    control_hwnd_ = ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kControlWindowClass,
+                                      L"NekoMoteControl", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
+                                      wc.hInstance, this);
+    if (!control_hwnd_)
+        throw std::runtime_error("cannot create Win32 control window");
+}
+
+void CALLBACK Host::Impl::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG id_object,
+                                         LONG id_child, DWORD, DWORD) noexcept
+{
+    Impl* self = active_instance_;
+    if (!self || self->options_.mode != HostMode::wallpaper)
+        return;
+
+    if (event == EVENT_SYSTEM_MINIMIZESTART)
+    {
+        // 最小化动画起始瞬间即忽略该遮挡窗口，实现零延迟立刻恢复桌面渲染。
+        self->minimizing_hwnd_ = hwnd;
+        self->occlusion_dirty_ = true;
+        return;
+    }
+    if (event == EVENT_SYSTEM_MINIMIZEEND)
+    {
+        if (self->minimizing_hwnd_ == hwnd)
+            self->minimizing_hwnd_ = nullptr;
+        self->occlusion_dirty_ = true;
+        return;
+    }
+    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MOVESIZEEND ||
+        event == EVENT_OBJECT_REORDER)
+    {
+        self->occlusion_dirty_ = true;
+        return;
+    }
+    if (id_object != OBJID_WINDOW || id_child != CHILDID_SELF || !hwnd)
+        return;
+    if (hwnd == self->hwnd_ || hwnd == self->input_hwnd_ || hwnd == self->control_hwnd_)
+        return;
+
+    if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY ||
+        event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_UNCLOAKED ||
+        event == EVENT_OBJECT_LOCATIONCHANGE)
+    {
+        if (event != EVENT_OBJECT_DESTROY && ::GetAncestor(hwnd, GA_ROOT) != hwnd)
+            return;
+        if (event == EVENT_OBJECT_LOCATIONCHANGE && !self->output_occluded_)
+        {
+            RECT rc{};
+            if (::GetWindowRect(hwnd, &rc) && (rc.right - rc.left) < self->width_ - 16 &&
+                (rc.bottom - rc.top) < self->height_ - 96)
+                return;
+        }
+        self->occlusion_dirty_ = true;
+    }
+}
+
+void Host::Impl::install_occlusion_hooks() noexcept
+{
+    if (options_.mode != HostMode::wallpaper || options_.frames != 0 || !options_.capture.empty())
+        return;
+    constexpr DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    sys_event_hook_ = ::SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
+                                        &Impl::win_event_proc, 0, 0, flags);
+    obj_event_hook_ = ::SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_UNCLOAKED, nullptr,
+                                        &Impl::win_event_proc, 0, 0, flags);
+}
+
+void Host::Impl::uninstall_occlusion_hooks() noexcept
+{
+    if (sys_event_hook_)
+    {
+        (void)::UnhookWinEvent(sys_event_hook_);
+        sys_event_hook_ = nullptr;
+    }
+    if (obj_event_hook_)
+    {
+        (void)::UnhookWinEvent(obj_event_hook_);
+        obj_event_hook_ = nullptr;
+    }
+}
+
+bool Host::Impl::is_output_occluded() const noexcept
+{
+    if (options_.mode != HostMode::wallpaper || options_.frames != 0 || !options_.capture.empty() ||
+        !output_present_ || width_ <= 0 || height_ <= 0)
+        return false;
+
+    const RECT mon_query{output_.x, output_.y, output_.x + width_, output_.y + height_};
+    const HMONITOR mon = ::MonitorFromRect(&mon_query, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!mon || !::GetMonitorInfoW(mon, &mi))
+        return false;
+
+    const HWND desktop_root =
+        desktop_target_.def_view ? ::GetAncestor(desktop_target_.def_view, GA_ROOT) : nullptr;
+
+    for (HWND w = ::GetTopWindow(nullptr); w != nullptr; w = ::GetWindow(w, GW_HWNDNEXT))
+    {
+        // 遍历到达桌面宿主层（含 Win+D 临时抬升的 SHELLDLL_DefView 容器）即停止，其下方的窗口不可能遮挡壁纸。
+        if (w == desktop_target_.progman || w == desktop_target_.parent_hwnd ||
+            (desktop_root && w == desktop_root))
+            break;
+        if (w == hwnd_ || w == input_hwnd_ || w == control_hwnd_ || w == minimizing_hwnd_)
+            continue;
+        if (!::IsWindowVisible(w) || ::IsIconic(w))
+            continue;
+
+        wchar_t cls[64]{};
+        if (::GetClassNameW(w, cls, 64) > 0)
+        {
+            if (std::wcscmp(cls, L"WorkerW") == 0 &&
+                ::FindWindowExW(w, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr)
+                break;
+            if (std::wcscmp(cls, L"Progman") == 0 || std::wcscmp(cls, L"WorkerW") == 0 ||
+                std::wcscmp(cls, L"SHELLDLL_DefView") == 0 ||
+                std::wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+                std::wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+                std::wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+                std::wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+                std::wcscmp(cls, L"NotifyIconOverflowWindow") == 0 ||
+                std::wcscmp(cls, L"Xaml_WindowedPopupClass") == 0 ||
+                std::wcscmp(cls, L"PopupHost") == 0 ||
+                std::wcscmp(cls, L"ControlCenterWindow") == 0 ||
+                std::wcscmp(cls, L"MultitaskingViewFrame") == 0 ||
+                std::wcscmp(cls, L"ForegroundStaging") == 0 ||
+                std::wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+                std::wcscmp(cls, L"Windows.UI.Input.InputSite.WindowClass") == 0 ||
+                std::wcscmp(cls, L"#32768") == 0)
+                continue;
+        }
+
+        const bool zoomed = (::IsZoomed(w) != FALSE);
+        const LONG_PTR ex = ::GetWindowLongPtrW(w, GWL_EXSTYLE);
+        if ((ex & WS_EX_TRANSPARENT) != 0 || (ex & WS_EX_NOACTIVATE) != 0 ||
+            (!zoomed && (ex & WS_EX_TOOLWINDOW) != 0))
+            continue;
+        if ((ex & WS_EX_LAYERED) != 0)
+        {
+            COLORREF key = 0;
+            BYTE alpha = 255;
+            DWORD flags = 0;
+            if (!::GetLayeredWindowAttributes(w, &key, &alpha, &flags))
+                continue;
+            if ((flags & LWA_COLORKEY) != 0 || ((flags & LWA_ALPHA) != 0 && alpha < 250))
+                continue;
+        }
+
+        DWORD cloaked = 0;
+        if (SUCCEEDED(::DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+            cloaked != 0)
+            continue;
+
+        RECT rgn_box{};
+        const int rgn_type = ::GetWindowRgnBox(w, &rgn_box);
+        if (rgn_type == COMPLEXREGION ||
+            (rgn_type == SIMPLEREGION &&
+             ((rgn_box.right - rgn_box.left) < (mi.rcWork.right - mi.rcWork.left) - 8 ||
+              (rgn_box.bottom - rgn_box.top) < (mi.rcWork.bottom - mi.rcWork.top) - 8)))
+            continue;
+
+        RECT bounds{};
+        if (FAILED(::DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds,
+                                           sizeof(bounds))) &&
+            !::GetWindowRect(w, &bounds))
+            continue;
+
+        const bool covers_fullscreen =
+            bounds.left <= mi.rcMonitor.left + 2 && bounds.top <= mi.rcMonitor.top + 2 &&
+            bounds.right >= mi.rcMonitor.right - 2 && bounds.bottom >= mi.rcMonitor.bottom - 2;
+        const bool covers_maximized_work =
+            zoomed && bounds.left <= mi.rcWork.left + 2 &&
+            bounds.top <= mi.rcWork.top + 2 && bounds.right >= mi.rcWork.right - 2 &&
+            bounds.bottom >= mi.rcWork.bottom - 2;
+        if (covers_maximized_work)
+            return true;
+        if (covers_fullscreen)
+        {
+            if (is_shell_or_tray_host_window(w))
+                continue;
+            return true;
+        }
+    }
+    return is_exclusive_fullscreen_game_on_monitor(mon, mi.rcMonitor);
+}
+
+void Host::Impl::select_initial_output()
+{
+    const auto available = query_outputs();
+    if (options_.list_outputs)
+    {
+        for (const auto& out : available)
+        {
+            std::cout << out.name << "  " << out.width << "x" << out.height << "  at (" << out.x
+                      << ", " << out.y << ")" << (out.primary ? "  [primary]" : "") << '\n';
+        }
+        return;
+    }
+    if (available.empty())
+        throw std::runtime_error("no active Win32 display outputs detected");
+
+    if (!options_.output.empty())
+    {
+        const auto it = std::find_if(available.begin(), available.end(),
+                                     [&](const OutputInfo& item)
+                                     { return item.name == options_.output; });
+        if (it == available.end())
+            throw std::runtime_error("requested Win32 output not found: " + options_.output);
+        output_ = *it;
+    }
+    else
+    {
+        const auto primary = std::find_if(available.begin(), available.end(),
+                                          [](const OutputInfo& item) { return item.primary; });
+        output_ = primary != available.end() ? *primary : available.front();
+    }
+    width_ = output_.width;
+    height_ = output_.height;
+    output_present_ = true;
+    std::fprintf(stderr, "[win32] output=%s geometry=%dx%d+%d+%d\n", output_.name.c_str(), width_,
+                 height_, output_.x, output_.y);
+}
+
+void Host::Impl::create_window(const DesktopHostTarget* pre_resolved)
+{
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_OWNDC;
+    wc.lpfnWndProc = &Impl::wnd_proc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.lpszClassName = kRenderWindowClass;
+    (void)::RegisterClassExW(&wc);
+
+    const bool offscreen_diag = !options_.capture.empty() || options_.frames != 0;
+    DWORD style = WS_POPUP;
+    DWORD ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+    if (!offscreen_diag)
+    {
+        if (options_.mode == HostMode::mascot)
+            ex_style |= WS_EX_TOPMOST | WS_EX_LAYERED;
+        else
+            ex_style |= WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY;
+    }
+
+    hwnd_ = ::CreateWindowExW(ex_style, kRenderWindowClass, L"NekoDesktop", style, output_.x,
+                              output_.y, width_, height_, nullptr, nullptr, wc.hInstance, this);
+    if (!hwnd_)
+        throw std::runtime_error("cannot create Win32 render window");
+
+    try
+    {
+        if (!offscreen_diag)
+        {
+            // Required for Windows 11 24H2/26H2+ when reparented under a layered
+            // WS_EX_NOREDIRECTIONBITMAP Progman: allocates a DWM redirection surface
+            // for our Vulkan/OpenGL swapchain.
+            (void)::SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
+
+            if (options_.mode == HostMode::wallpaper)
+            {
+                attach_to_desktop(pre_resolved);
+                create_input_shield();
+            }
+            else
+            {
+                MARGINS margins{-1, -1, -1, -1};
+                (void)::DwmExtendFrameIntoClientArea(hwnd_, &margins);
+                ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+    catch (...)
+    {
+        if (input_hwnd_ && ::IsWindow(input_hwnd_))
+            ::DestroyWindow(input_hwnd_);
+        input_hwnd_ = nullptr;
+        if (hwnd_ && ::IsWindow(hwnd_))
+            ::DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+        desktop_attached_ = false;
+        throw;
+    }
+}
+
+void Host::Impl::attach_to_desktop(const DesktopHostTarget* pre_resolved)
+{
+    desktop_target_ = pre_resolved ? *pre_resolved : resolve_desktop_target();
+
+    POINT pt{output_.x, output_.y};
+    (void)::ScreenToClient(desktop_target_.parent_hwnd, &pt);
+
+    (void)::SetParent(hwnd_, desktop_target_.parent_hwnd);
+    // SetParent 跨进程挂载子窗口时，Windows 内核会隐式调用 AttachThreadInput 将渲染线程与
+    // explorer.exe 桌面线程的输入队列耦合；挂载后立即显式解绑，避免任一侧繁忙连带冻结桌面输入队列。
+    const DWORD parent_tid = ::GetWindowThreadProcessId(desktop_target_.parent_hwnd, nullptr);
+    const DWORD self_tid = ::GetCurrentThreadId();
+    if (parent_tid != 0 && parent_tid != self_tid)
+        (void)::AttachThreadInput(self_tid, parent_tid, FALSE);
+
+    LONG_PTR style = ::GetWindowLongPtrW(hwnd_, GWL_STYLE);
+    style = (style & ~static_cast<LONG_PTR>(WS_POPUP)) |
+            static_cast<LONG_PTR>(WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+    (void)::SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
+
+    (void)::SetWindowPos(hwnd_, desktop_target_.insert_after, static_cast<int>(pt.x),
+                         static_cast<int>(pt.y), width_, height_,
+                         SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOSENDCHANGING);
+    desktop_attached_ = true;
+    std::fprintf(stderr, "[win32] attached to %s desktop layer (client=%ld,%ld size=%dx%d)\n",
+                 desktop_target_.layered_progman ? "Win11-24H2+ Progman" : "WorkerW", pt.x, pt.y,
+                 width_, height_);
+}
+
+void Host::Impl::create_input_shield()
+{
+    if (options_.input != InputMode::interactive || options_.frames != 0 ||
+        !options_.capture.empty() || !desktop_target_.progman)
+        return;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &Impl::wnd_proc;
+    wc.hInstance = ::GetModuleHandleW(nullptr);
+    wc.hbrBackground = static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH));
+    wc.lpszClassName = kInputShieldClass;
+    (void)::RegisterClassExW(&wc);
+
+    // 24x24 顶层超轻量透明拦截块（Alpha=1/255 视觉完全不可见），Z 序严格置于 Progman 正上方、
+    // 一切普通应用窗口下方：平时隐藏（SW_HIDE）零开销透传给桌面图标与框选；仅当指针位于露出的
+    // 角色或 UI 控件上时跟随光标显现并独占点击/拖拽/滚轮，彻底避免桌面蓝框框选与连带拖动图标。
+    const DWORD ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    input_hwnd_ = ::CreateWindowExW(ex_style, kInputShieldClass, L"NekoMoteInputShield", WS_POPUP,
+                                    output_.x, output_.y, 24, 24, nullptr, nullptr, wc.hInstance,
+                                    this);
+    if (!input_hwnd_)
+    {
+        std::fprintf(stderr, "[win32] warning: cannot create input shield (err=%lu)\n",
+                     ::GetLastError());
+        return;
+    }
+
+    input_shield_visible_ = false;
+    (void)::SetLayeredWindowAttributes(input_hwnd_, 0, 1, LWA_ALPHA);
+}
+
+void Host::Impl::destroy_graphics_and_windows() noexcept
+{
+    interactive_button_held_ = false;
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (vk_host_.device)
+        vkDeviceWaitIdle(vk_host_.device);
+#endif
+    if (wallpaper_)
+    {
+        nekomote_wallpaper_destroy(wallpaper_);
+        wallpaper_ = nullptr;
+    }
+#if defined(NEKOMOTE_HAS_VULKAN)
+    vk_host_c_destroy(&vk_host_);
+    vk_host_ = VkHostC{};
+#endif
+    if (gl_context_)
+    {
+        ::wglMakeCurrent(nullptr, nullptr);
+        ::wglDeleteContext(gl_context_);
+        gl_context_ = nullptr;
+    }
+    if (dc_ && hwnd_)
+    {
+        ::ReleaseDC(hwnd_, dc_);
+        dc_ = nullptr;
+    }
+    if (input_hwnd_)
+    {
+        if (::IsWindow(input_hwnd_))
+            ::DestroyWindow(input_hwnd_);
+        input_hwnd_ = nullptr;
+    }
+    if (hwnd_)
+    {
+        if (::IsWindow(hwnd_))
+            ::DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+    }
+}
+
+void Host::Impl::recover_desktop_or_graphics(bool force_full_rebuild) noexcept
+{
+    if (options_.frames != 0 || !options_.capture.empty())
+        return;
+    const auto now = Clock::now();
+    if (now < next_recovery_attempt_)
+        return;
+    next_recovery_attempt_ = now + std::chrono::milliseconds(500);
+
+    struct RecreatingGuard
+    {
+        bool& flag;
+        ~RecreatingGuard()
+        {
+            flag = false;
+        }
+    } guard{recreating_window_};
+    recreating_window_ = true;
+    interactive_button_held_ = false;
+    input_shield_visible_ = false;
+    pointer_inside_ = false;
+
+    DesktopHostTarget probed_target{};
+    const DesktopHostTarget* pre_resolved = nullptr;
+    if (options_.mode == HostMode::wallpaper)
+    {
+        if (!try_resolve_desktop_target(probed_target))
+        {
+            // Explorer 正在重启或桌面壳层尚未完成创建 SHELLDLL_DefView：保留现有 Vulkan 设备与角色实例，
+            // 500ms 后无阻塞重试，避免在桌面未就绪时误销毁上下文或阻塞消息泵。
+            if (input_hwnd_ && ::IsWindow(input_hwnd_))
+                ::ShowWindow(input_hwnd_, SW_HIDE);
+            need_desktop_reattach_ = true;
+            return;
+        }
+        pre_resolved = &probed_target;
+    }
+
+#if defined(NEKOMOTE_HAS_VULKAN)
+    // 优先无损替换表面（例如 Explorer 重启或 DWM 表面丢失时无需重载模型与纹理）。
+    if (!force_full_rebuild && options_.backend == Backend::vulkan && vk_host_.device && wallpaper_)
+    {
+        try
+        {
+            if (input_hwnd_ && ::IsWindow(input_hwnd_))
+                ::DestroyWindow(input_hwnd_);
+            input_hwnd_ = nullptr;
+            if (hwnd_ && ::IsWindow(hwnd_))
+                ::DestroyWindow(hwnd_);
+            hwnd_ = nullptr;
+
+            create_window(pre_resolved);
+            VkWin32SurfaceCreateInfoKHR info{};
+            info.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+            info.hinstance = ::GetModuleHandleW(nullptr);
+            info.hwnd = hwnd_;
+            VkSurfaceKHR new_surface = VK_NULL_HANDLE;
+            if (vkCreateWin32SurfaceKHR(vk_host_.instance, &info, nullptr, &new_surface) ==
+                    VK_SUCCESS &&
+                vk_host_c_replace_surface(&vk_host_, new_surface) == 0)
+            {
+                if (width_ > 0 && height_ > 0)
+                    (void)nekomote_wallpaper_set_output_size(wallpaper_, width_, height_);
+                need_desktop_reattach_ = false;
+                idle_wait_ = false;
+                occlusion_dirty_ = true;
+                last_frame_ = next_frame_ = Clock::now();
+                std::fputs("[win32] recovered desktop window and Vulkan surface seamlessly\n",
+                           stderr);
+                return;
+            }
+        }
+        catch (const std::exception& err)
+        {
+            std::fprintf(stderr, "[win32] surface-only recovery failed (%s); rebuilding device\n",
+                         err.what());
+        }
+    }
+#else
+    (void)force_full_rebuild;
+#endif
+
+    int ui_open = 0;
+    int ui_drawer = -1;
+    float ui_scroll = 0.0f;
+    int was_paused = 0;
+    if (wallpaper_)
+    {
+        nekomote_wallpaper_get_ui_view(wallpaper_, &ui_open, &ui_drawer, &ui_scroll);
+        was_paused = nekomote_wallpaper_paused(wallpaper_);
+    }
+
+    try
+    {
+        destroy_graphics_and_windows();
+        options_.ui_open = (ui_open != 0);
+        create_window(pre_resolved);
+        initialize_wallpaper();
+        if (wallpaper_)
+        {
+            nekomote_wallpaper_set_ui_view(wallpaper_, ui_open, ui_drawer, ui_scroll);
+            if (was_paused)
+                (void)nekomote_wallpaper_set_paused(wallpaper_, 1);
+        }
+        sync_host_choices_to_ui();
+        update_tray_tooltip();
+        need_desktop_reattach_ = false;
+        occlusion_dirty_ = true;
+        last_frame_ = next_frame_ = Clock::now();
+        std::fputs("[win32] rebuilt desktop window and graphics context\n", stderr);
+    }
+    catch (const std::exception& err)
+    {
+        std::fprintf(stderr, "[win32] graphics/desktop recovery deferred: %s\n", err.what());
+        need_desktop_reattach_ = true;
+        next_recovery_attempt_ = Clock::now() + std::chrono::seconds(2);
+    }
+}
+
+void Host::Impl::register_raw_input()
+{
+    if (options_.input != InputMode::interactive || options_.frames != 0 || !control_hwnd_)
+        return;
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
+    rid.usUsage = 0x02;     // HID_USAGE_GENERIC_MOUSE
+    rid.dwFlags = RIDEV_INPUTSINK;
+    rid.hwndTarget = control_hwnd_;
+    if (!::RegisterRawInputDevices(&rid, 1, sizeof(rid)))
+        std::fputs("[win32] warning: RegisterRawInputDevices failed; desktop pointer disabled\n",
+                   stderr);
+}
+
+void Host::Impl::initialize_gl()
+{
+    dc_ = ::GetDC(hwnd_);
+    if (!dc_)
+        throw std::runtime_error("cannot acquire HDC for OpenGL window");
+
+    PIXELFORMATDESCRIPTOR pfd{};
+    pfd.nSize = sizeof(pfd);
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.cAlphaBits = 8;
+    pfd.iLayerType = PFD_MAIN_PLANE;
+
+    const int pf = ::ChoosePixelFormat(dc_, &pfd);
+    if (pf == 0 || !::SetPixelFormat(dc_, pf, &pfd))
+        throw std::runtime_error("cannot configure Win32 OpenGL pixel format");
+
+    HGLRC legacy = ::wglCreateContext(dc_);
+    if (!legacy || !::wglMakeCurrent(dc_, legacy))
+        throw std::runtime_error("cannot create bootstrap WGL context");
+
+    auto create_attribs = reinterpret_cast<PfnWglCreateContextAttribsARB>(
+        reinterpret_cast<void*>(::wglGetProcAddress("wglCreateContextAttribsARB")));
+    if (!create_attribs)
+    {
+        ::wglMakeCurrent(nullptr, nullptr);
+        ::wglDeleteContext(legacy);
+        throw std::runtime_error("WGL_ARB_create_context is unavailable");
+    }
+
+    const int attribs[] = {
+        kWglContextMajorVersionArb, 3,
+        kWglContextMinorVersionArb, 3,
+        kWglContextProfileMaskArb, kWglContextCoreProfileBitArb,
+        0};
+    gl_context_ = create_attribs(dc_, nullptr, attribs);
+    ::wglMakeCurrent(nullptr, nullptr);
+    ::wglDeleteContext(legacy);
+    if (!gl_context_ || !::wglMakeCurrent(dc_, gl_context_))
+        throw std::runtime_error("cannot create OpenGL 3.3 core WGL context");
+
+    nekomote::host_gpu::verify_opengl(options_.gpu, load_gl);
+}
+
+#if defined(NEKOMOTE_HAS_VULKAN)
+void Host::Impl::initialize_vulkan()
+{
+    std::memset(&vk_host_, 0, sizeof(vk_host_));
+    vk_host_.prefer_transparent_alpha = (options_.mode == HostMode::mascot) ? 1 : 0;
+
+    const char* extensions[] = {
+        VK_KHR_SURFACE_EXTENSION_NAME,
+        VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
+    };
+    if (vk_host_c_create_instance(&vk_host_, extensions, 2) != 0)
+        throw std::runtime_error("cannot create Vulkan instance");
+
+    VkWin32SurfaceCreateInfoKHR info{};
+    info.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+    info.hinstance = ::GetModuleHandleW(nullptr);
+    info.hwnd = hwnd_;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    const VkResult res = vkCreateWin32SurfaceKHR(vk_host_.instance, &info, nullptr, &surface);
+    if (res != VK_SUCCESS)
+        throw std::runtime_error("cannot create Vulkan Win32 surface: " +
+                                 std::to_string(static_cast<int>(res)));
+
+    if (vk_host_c_select_device(&vk_host_, surface,
+                                options_.gpu.empty() ? nullptr : options_.gpu.c_str()) != 0 ||
+        vk_host_c_create_device(&vk_host_) != 0)
+        throw std::runtime_error("cannot initialize Vulkan Win32 device");
+}
+#endif
+
+void Host::Impl::initialize_wallpaper()
+{
+    if (options_.backend == Backend::vulkan)
+    {
+#if defined(NEKOMOTE_HAS_VULKAN)
+        initialize_vulkan();
+        nekomote_vk_device_context ctx{};
+        ctx.instance = vk_host_.instance;
+        ctx.physical_device = vk_host_.physical_device;
+        ctx.device = vk_host_.device;
+        ctx.graphics_queue = vk_host_.graphics_queue;
+        ctx.graphics_queue_family = vk_host_.graphics_family;
+        ctx.color_format = static_cast<int32_t>(VK_FORMAT_R8G8B8A8_UNORM);
+        wallpaper_ = nekomote_wallpaper_create_vk(ctx);
+#else
+        throw std::runtime_error("Vulkan backend is not enabled in this build");
+#endif
+    }
+    else
+    {
+        initialize_gl();
+        wallpaper_ = nekomote_wallpaper_create(load_gl);
+    }
+
+    if (!wallpaper_)
+    {
+        const char* detail = nekomote_error_message();
+        throw std::runtime_error(std::string("cannot create wallpaper instance: ") +
+                                 (detail ? detail : "unknown error"));
+    }
+
+    if (!options_.state.empty())
+    {
+        const auto state_str = options_.state.string();
+        check(nekomote_wallpaper_set_config_path(wallpaper_, state_str.c_str()),
+              "set wallpaper panel state path");
+    }
+    if (options_.no_save)
+        check(nekomote_wallpaper_set_no_save(wallpaper_, 1), "set no-save");
+    if (options_.frames != 0)
+        check(nekomote_wallpaper_set_seed(wallpaper_, 1), "set diagnostic seed");
+    if (options_.mode == HostMode::mascot)
+        check(nekomote_wallpaper_set_transparent_background(wallpaper_, 1),
+              "enable mascot transparent backdrop");
+    check(nekomote_wallpaper_set_output_size(wallpaper_, width_, height_),
+          "set initial output size");
+
+    if (!options_.assets.empty())
+    {
+        check(nekomote_wallpaper_set_assets_dir(wallpaper_, options_.assets.c_str()),
+              "scan assets directory");
+        check(nekomote_wallpaper_set_exit_enabled(wallpaper_, 1), "enable UI exit action");
+        if (options_.muted)
+            check(nekomote_wallpaper_set_muted(wallpaper_, 1), "set startup mute");
+        if (options_.ui_open)
+            check(nekomote_wallpaper_set_ui_open(wallpaper_, 1), "open control panel");
+        check(nekomote_wallpaper_load_initial(wallpaper_), "load initial character");
+        if (options_.mode == HostMode::mascot)
+            check(nekomote_wallpaper_clear_background(wallpaper_), "clear mascot background");
+        if (options_.frames == 0)
+            sync_host_choices_to_ui();
+    }
+    else
+    {
+        if (options_.muted)
+            check(nekomote_wallpaper_set_muted(wallpaper_, 1), "set startup mute");
+        check(nekomote_wallpaper_load_model(
+                  wallpaper_, options_.model.c_str(),
+                  options_.session.empty() ? "" : options_.session.c_str()),
+              "load diagnostic model");
+    }
+}
+
+void Host::Impl::sync_host_choices_to_ui()
+{
+    if (!wallpaper_ || options_.assets.empty() || options_.frames != 0)
+        return;
+
+    cached_outputs_ = query_outputs();
+    std::vector<std::string> out_labels;
+    out_labels.reserve(cached_outputs_.size());
+    std::vector<nekomote_host_choice> out_choices;
+    out_choices.reserve(cached_outputs_.size());
+    for (const auto& out : cached_outputs_)
+    {
+        out_labels.push_back(format_output_label(out));
+        out_choices.push_back(
+            {out.name.c_str(), out_labels.back().c_str(), out.primary ? "@primary" : ""});
+    }
+    check(nekomote_wallpaper_set_host_outputs(wallpaper_, out_choices.data(), out_choices.size(),
+                                              output_.name.c_str()),
+          "sync Win32 outputs to UI");
+
+    if (options_.backend == Backend::vulkan)
+    {
+        cached_gpus_ = nekomote::host_gpu::discover();
+        std::vector<std::string> gpu_labels;
+        gpu_labels.reserve(cached_gpus_.size());
+        std::vector<nekomote_host_choice> gpu_choices;
+        gpu_choices.reserve(cached_gpus_.size());
+        for (const auto& gpu : cached_gpus_)
+        {
+            gpu_labels.push_back(format_gpu_label(gpu));
+            gpu_choices.push_back({gpu.selector.c_str(), gpu_labels.back().c_str(), ""});
+        }
+        check(nekomote_wallpaper_set_host_gpus(wallpaper_, gpu_choices.data(), gpu_choices.size(),
+                                               1, options_.gpu.c_str()),
+              "sync Win32 GPUs to UI");
+    }
+}
+
+void Host::Impl::switch_output(const std::string& output_name)
+{
+    const auto available = query_outputs();
+    const auto it = std::find_if(available.begin(), available.end(),
+                                 [&](const OutputInfo& item) { return item.name == output_name; });
+    if (it == available.end())
+        return;
+
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (options_.backend == Backend::vulkan && vk_host_.device)
+        (void)vk_host_c_wait_ready(&vk_host_);
+#endif
+    options_.output = it->name;
+    output_ = *it;
+    output_present_ = true;
+    width_ = output_.width;
+    height_ = output_.height;
+
+    if (desktop_attached_ && desktop_target_.parent_hwnd && hwnd_)
+    {
+        POINT pt{output_.x, output_.y};
+        (void)::ScreenToClient(desktop_target_.parent_hwnd, &pt);
+        (void)::SetWindowPos(hwnd_, desktop_target_.insert_after, static_cast<int>(pt.x),
+                             static_cast<int>(pt.y), width_, height_,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (input_hwnd_ && input_shield_visible_)
+        {
+            ::ShowWindow(input_hwnd_, SW_HIDE);
+            input_shield_visible_ = false;
+        }
+        if (desktop_target_.progman)
+            (void)::RedrawWindow(desktop_target_.progman, nullptr, nullptr,
+                                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+    else if (hwnd_ && options_.frames == 0 && options_.capture.empty())
+    {
+        (void)::SetWindowPos(hwnd_, nullptr, output_.x, output_.y, width_, height_,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+
+    if (wallpaper_ && width_ > 0 && height_ > 0)
+        check(nekomote_wallpaper_set_output_size(wallpaper_, width_, height_),
+              "switch Win32 display output");
+    sync_host_choices_to_ui();
+    occlusion_dirty_ = true;
+    refresh_availability();
+    next_frame_ = Clock::now();
+    std::fprintf(stderr, "[win32] switched output=%s geometry=%dx%d+%d+%d\n", output_.name.c_str(),
+                 width_, height_, output_.x, output_.y);
+}
+
+void Host::Impl::switch_gpu(const std::string& gpu_selector)
+{
+    if (options_.backend != Backend::vulkan || gpu_selector == options_.gpu)
+        return;
+
+    int ui_open = 0;
+    int ui_drawer = -1;
+    float ui_scroll = 0.0f;
+    int was_paused = 0;
+    if (wallpaper_)
+    {
+        nekomote_wallpaper_get_ui_view(wallpaper_, &ui_open, &ui_drawer, &ui_scroll);
+        was_paused = nekomote_wallpaper_paused(wallpaper_);
+    }
+
+    const std::string previous_gpu = options_.gpu;
+    struct RecreatingGuard
+    {
+        bool& flag;
+        ~RecreatingGuard()
+        {
+            flag = false;
+        }
+    } guard{recreating_window_};
+    recreating_window_ = true;
+    destroy_graphics_and_windows();
+
+    options_.gpu = gpu_selector;
+    options_.ui_open = (ui_open != 0);
+    pointer_inside_ = false;
+    try
+    {
+        create_window();
+        initialize_wallpaper();
+    }
+    catch (const std::exception& err)
+    {
+        std::fprintf(stderr, "[win32] GPU switch to '%s' failed (%s); restoring previous GPU\n",
+                     gpu_selector.c_str(), err.what());
+        destroy_graphics_and_windows();
+        options_.gpu = previous_gpu;
+        create_window();
+        initialize_wallpaper();
+    }
+
+    if (wallpaper_)
+    {
+        nekomote_wallpaper_set_ui_view(wallpaper_, ui_open, ui_drawer, ui_scroll);
+        if (was_paused)
+            (void)nekomote_wallpaper_set_paused(wallpaper_, 1);
+    }
+    sync_host_choices_to_ui();
+    update_tray_tooltip();
+    last_frame_ = next_frame_ = Clock::now();
+}
+
+void Host::Impl::poll_ui_hardware_requests()
+{
+    if (!wallpaper_)
+        return;
+    if (nekomote_wallpaper_poll_exit_request(wallpaper_) != 0)
+    {
+        closed_ = true;
+        return;
+    }
+    const int out_idx = nekomote_wallpaper_poll_output_selection(wallpaper_);
+    if (out_idx >= 0 && static_cast<std::size_t>(out_idx) < cached_outputs_.size())
+        switch_output(cached_outputs_[static_cast<std::size_t>(out_idx)].name);
+
+    const int gpu_idx = nekomote_wallpaper_poll_gpu_selection(wallpaper_);
+    if (gpu_idx == -1)
+        switch_gpu("");
+    else if (gpu_idx >= 0 && static_cast<std::size_t>(gpu_idx) < cached_gpus_.size())
+        switch_gpu(cached_gpus_[static_cast<std::size_t>(gpu_idx)].selector);
+}
+
+void Host::Impl::setup_tray_icon()
+{
+    if (!options_.tray_icon || !control_hwnd_)
+        return;
+    if (!custom_tray_icon_)
+        custom_tray_icon_ = create_tray_hicon(options_.assets);
+
+    std::string tip = "NekoDesktop 动态壁纸";
+    if (wallpaper_)
+    {
+        if (const char* ch = nekomote_wallpaper_current_character_name(wallpaper_); ch && *ch)
+        {
+            tip = "NekoDesktop - ";
+            tip += ch;
+        }
+    }
+    tray_added_ = true;
+    tray_worker_.start(control_hwnd_, custom_tray_icon_, utf8_to_wide(tip));
+}
+
+void Host::Impl::update_tray_tooltip()
+{
+    if (!tray_added_ || !wallpaper_ || !control_hwnd_)
+        return;
+    std::string tip = "NekoDesktop";
+    if (const char* ch = nekomote_wallpaper_current_character_name(wallpaper_); ch && *ch)
+    {
+        tip += " - ";
+        tip += ch;
+    }
+    tray_worker_.update_tip(utf8_to_wide(tip));
+}
+
+void Host::Impl::remove_tray_icon() noexcept
+{
+    tray_worker_.shutdown();
+    tray_added_ = false;
+}
+
+void Host::Impl::show_tray_menu()
+{
+    if (!wallpaper_)
+        return;
+    HMENU menu = ::CreatePopupMenu();
+    if (!menu)
+        return;
+
+    const bool ui_open = nekomote_wallpaper_ui_open(wallpaper_) != 0;
+    const bool paused = nekomote_wallpaper_paused(wallpaper_) != 0;
+    const bool muted = nekomote_wallpaper_muted(wallpaper_) != 0;
+
+    ::AppendMenuW(menu, MF_STRING | (ui_open ? MF_CHECKED : MF_UNCHECKED), kCmdTogglePanel,
+                  L"展开控制面板");
+    ::AppendMenuW(menu, MF_STRING | (paused ? MF_CHECKED : MF_UNCHECKED), kCmdTogglePause,
+                  L"暂停播放");
+    ::AppendMenuW(menu, MF_STRING | (muted ? MF_CHECKED : MF_UNCHECKED), kCmdToggleMute, L"静音");
+
+    const int char_count = nekomote_wallpaper_character_count(wallpaper_);
+    if (char_count > 0)
+    {
+        ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        HMENU char_menu = ::CreatePopupMenu();
+        const int cur_char = nekomote_wallpaper_current_character(wallpaper_);
+        const int limit = std::min(char_count, 500);
+        for (int i = 0; i < limit; ++i)
+        {
+            const char* cname = nekomote_wallpaper_character_name(wallpaper_, i);
+            const auto wname = utf8_to_wide(cname ? cname : "");
+            ::AppendMenuW(char_menu,
+                          MF_STRING | (i == cur_char ? MF_CHECKED : MF_UNCHECKED),
+                          kCmdCharacterBase + static_cast<UINT>(i), wname.c_str());
+        }
+        ::AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(char_menu), L"切换角色");
+        ::AppendMenuW(menu, MF_STRING, kCmdNextCharacter, L"下一个角色");
+    }
+
+    const int bg_count = nekomote_wallpaper_background_count(wallpaper_);
+    if (bg_count > 0 && options_.mode == HostMode::wallpaper)
+    {
+        HMENU bg_menu = ::CreatePopupMenu();
+        const int cur_bg = nekomote_wallpaper_has_background(wallpaper_)
+                               ? nekomote_wallpaper_current_background(wallpaper_)
+                               : -1;
+        ::AppendMenuW(bg_menu, MF_STRING | (cur_bg < 0 ? MF_CHECKED : MF_UNCHECKED),
+                      kCmdClearBackground, L"无背景");
+        ::AppendMenuW(bg_menu, MF_SEPARATOR, 0, nullptr);
+        const int limit = std::min(bg_count, 500);
+        for (int i = 0; i < limit; ++i)
+        {
+            const char* bname = nekomote_wallpaper_background_name(wallpaper_, i);
+            const auto wname = utf8_to_wide(bname ? bname : "");
+            ::AppendMenuW(bg_menu, MF_STRING | (i == cur_bg ? MF_CHECKED : MF_UNCHECKED),
+                          kCmdBackgroundBase + static_cast<UINT>(i), wname.c_str());
+        }
+        ::AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(bg_menu), L"切换背景");
+        ::AppendMenuW(menu, MF_STRING, kCmdNextBackground, L"下一个背景");
+    }
+
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    cached_outputs_ = query_outputs();
+    if (!cached_outputs_.empty())
+    {
+        HMENU out_menu = ::CreatePopupMenu();
+        const std::size_t limit = std::min<std::size_t>(cached_outputs_.size(), 32);
+        for (std::size_t i = 0; i < limit; ++i)
+        {
+            std::string label = format_output_label(cached_outputs_[i]);
+            if (cached_outputs_[i].primary)
+                label += " [主屏]";
+            const auto wlabel = utf8_to_wide(label);
+            ::AppendMenuW(out_menu,
+                          MF_STRING |
+                              (cached_outputs_[i].name == output_.name ? MF_CHECKED : MF_UNCHECKED),
+                          kCmdOutputBase + static_cast<UINT>(i), wlabel.c_str());
+        }
+        ::AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(out_menu), L"显示屏幕");
+    }
+    if (options_.backend == Backend::vulkan)
+    {
+        cached_gpus_ = nekomote::host_gpu::discover();
+        HMENU gpu_menu = ::CreatePopupMenu();
+        ::AppendMenuW(gpu_menu,
+                      MF_STRING | (options_.gpu.empty() ? MF_CHECKED : MF_UNCHECKED),
+                      kCmdGpuAuto, L"自动选择 (默认)");
+        if (!cached_gpus_.empty())
+            ::AppendMenuW(gpu_menu, MF_SEPARATOR, 0, nullptr);
+        const std::size_t limit = std::min<std::size_t>(cached_gpus_.size(), 32);
+        for (std::size_t i = 0; i < limit; ++i)
+        {
+            const std::string label =
+                cached_gpus_[i].name.empty() ? cached_gpus_[i].selector : cached_gpus_[i].name;
+            const auto wlabel = utf8_to_wide(label);
+            ::AppendMenuW(gpu_menu,
+                          MF_STRING | (cached_gpus_[i].selector == options_.gpu ? MF_CHECKED
+                                                                                : MF_UNCHECKED),
+                          kCmdGpuBase + static_cast<UINT>(i), wlabel.c_str());
+        }
+        ::AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(gpu_menu), L"渲染显卡");
+    }
+
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu, MF_STRING, kCmdFit, L"适配屏幕");
+    ::AppendMenuW(menu, MF_STRING, kCmdReset, L"重置状态");
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu, MF_STRING, kCmdExit, L"退出 NekoDesktop");
+
+    if (modal_menu_open_)
+    {
+        ::DestroyMenu(menu);
+        return;
+    }
+
+    POINT cursor{};
+    ::GetCursorPos(&cursor);
+    HWND menu_owner = control_hwnd_ ? control_hwnd_ : hwnd_;
+    (void)::SetForegroundWindow(menu_owner);
+    // TrackPopupMenu 会进入系统模态消息循环阻塞主循环；启动高频率 WM_TIMER 在菜单打开期间按帧率继续流畅渲染。
+    modal_menu_open_ = true;
+    const bool use_modal_timer = (options_.frames == 0 && options_.capture.empty() && menu_owner);
+    if (use_modal_timer)
+        (void)::SetTimer(menu_owner, kModalRenderTimerId, 10, nullptr);
+    const UINT selected = static_cast<UINT>(::TrackPopupMenu(
+        menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, menu_owner,
+        nullptr));
+    if (use_modal_timer)
+        (void)::KillTimer(menu_owner, kModalRenderTimerId);
+    modal_menu_open_ = false;
+    ::PostMessageW(menu_owner, WM_NULL, 0, 0);
+    ::DestroyMenu(menu);
+
+    if (selected != 0)
+        execute_tray_command(selected);
+}
+
+void Host::Impl::execute_tray_command(UINT cmd)
+{
+    if (!wallpaper_)
+        return;
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (options_.backend == Backend::vulkan && vk_host_.device)
+        (void)vk_host_c_wait_ready(&vk_host_);
+#endif
+    if (cmd == kCmdTogglePanel)
+    {
+        const int next = nekomote_wallpaper_ui_open(wallpaper_) ? 0 : 1;
+        (void)nekomote_wallpaper_set_ui_open(wallpaper_, next);
+    }
+    else if (cmd == kCmdTogglePause)
+    {
+        const int next = nekomote_wallpaper_paused(wallpaper_) ? 0 : 1;
+        (void)nekomote_wallpaper_set_paused(wallpaper_, next);
+    }
+    else if (cmd == kCmdToggleMute)
+    {
+        const int next = nekomote_wallpaper_muted(wallpaper_) ? 0 : 1;
+        (void)nekomote_wallpaper_set_muted(wallpaper_, next);
+    }
+    else if (cmd == kCmdNextCharacter)
+    {
+        (void)nekomote_wallpaper_key(wallpaper_, NEKOMOTE_KEY_TAB, NEKOMOTE_MOUSE_PRESS);
+    }
+    else if (cmd == kCmdNextBackground)
+    {
+        (void)nekomote_wallpaper_key(wallpaper_, NEKOMOTE_KEY_N, NEKOMOTE_MOUSE_PRESS);
+    }
+    else if (cmd == kCmdClearBackground)
+    {
+        (void)nekomote_wallpaper_clear_background(wallpaper_);
+    }
+    else if (cmd == kCmdFit)
+    {
+        (void)nekomote_wallpaper_fit(wallpaper_);
+    }
+    else if (cmd == kCmdReset)
+    {
+        (void)nekomote_wallpaper_reset(wallpaper_);
+    }
+    else if (cmd == kCmdExit)
+    {
+        closed_ = true;
+    }
+    else if (cmd >= kCmdCharacterBase && cmd < kCmdBackgroundBase)
+    {
+        const int idx = static_cast<int>(cmd - kCmdCharacterBase);
+        (void)nekomote_wallpaper_switch_character(wallpaper_, idx);
+    }
+    else if (cmd >= kCmdBackgroundBase && cmd < kCmdBackgroundBase + 1000)
+    {
+        const int idx = static_cast<int>(cmd - kCmdBackgroundBase);
+        (void)nekomote_wallpaper_switch_background(wallpaper_, idx);
+    }
+    else if (cmd >= kCmdOutputBase && cmd < kCmdGpuAuto)
+    {
+        const std::size_t idx = static_cast<std::size_t>(cmd - kCmdOutputBase);
+        if (idx < cached_outputs_.size())
+            switch_output(cached_outputs_[idx].name);
+    }
+    else if (cmd == kCmdGpuAuto)
+    {
+        switch_gpu("");
+    }
+    else if (cmd >= kCmdGpuBase && cmd < kCmdGpuBase + 32)
+    {
+        const std::size_t idx = static_cast<std::size_t>(cmd - kCmdGpuBase);
+        if (idx < cached_gpus_.size())
+            switch_gpu(cached_gpus_[idx].selector);
+    }
+    wake_if_idle();
+}
+
+void Host::Impl::update_mascot_click_through(double local_x, double local_y)
+{
+    if (options_.mode != HostMode::mascot || !hwnd_ || !wallpaper_)
+        return;
+    const nekomote_hit_kind hit = nekomote_wallpaper_hit_test(wallpaper_, local_x, local_y);
+    const bool external_button_down =
+        !interactive_button_held_ &&
+        (((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+         ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0));
+    const bool pass_through =
+        external_button_down || ((hit == NEKOMOTE_HIT_NONE) && !interactive_button_held_);
+    if (pass_through == mascot_transparent_input_)
+        return;
+    mascot_transparent_input_ = pass_through;
+    LONG_PTR ex = ::GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+    if (pass_through)
+        ex |= static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+    else
+        ex &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
+    (void)::SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+}
+
+void Host::Impl::forward_gaze_position(POINT pt)
+{
+    if (!wallpaper_ || host_unavailable_)
+        return;
+    // 视线坐标仅更新 CPU 会话参数，不触碰 GPU 资源，禁止在此同步等待上一帧 Vulkan 围栏以免阻塞鼠标输入。
+    const double lx = static_cast<double>(pt.x - output_.x);
+    const double ly = static_cast<double>(pt.y - output_.y);
+    const uint64_t now_ms = timestamp_ms();
+    if (!pointer_inside_)
+    {
+        pointer_inside_ = true;
+        (void)nekomote_wallpaper_pointer_enter(wallpaper_, lx, ly);
+    }
+    else
+    {
+        (void)nekomote_wallpaper_pointer_move(wallpaper_, lx, ly, now_ms);
+    }
+}
+
+void Host::Impl::update_input_shield(POINT pt)
+{
+    if (options_.mode != HostMode::wallpaper || !input_hwnd_ || !wallpaper_)
+        return;
+
+    bool want_visible = false;
+    if (interactive_button_held_)
+    {
+        want_visible = true;
+    }
+    else
+    {
+        // 若鼠标左键是在空白桌面（拦截块未显示时）按下的，说明用户正在框选桌面或拖拽桌面图标，保持隐藏不打断；
+        // 若拦截块已处于显示状态（鼠标原本就悬停在角色或控件上），按下左键时必须继续保持显示以接收 WM_LBUTTONDOWN。
+        const bool external_drag_in_progress =
+            (!input_shield_visible_ && ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)) ||
+            ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+        const bool inside_monitor = pt.x >= output_.x && pt.x < output_.x + width_ &&
+                                    pt.y >= output_.y && pt.y < output_.y + height_;
+        if (!external_drag_in_progress && inside_monitor)
+        {
+            HWND under_cursor = ::WindowFromPoint(pt);
+            if (is_desktop_surface_window(under_cursor, hwnd_, input_hwnd_))
+            {
+                const double lx = static_cast<double>(pt.x - output_.x);
+                const double ly = static_cast<double>(pt.y - output_.y);
+                want_visible =
+                    (nekomote_wallpaper_hit_test(wallpaper_, lx, ly) != NEKOMOTE_HIT_NONE);
+            }
+        }
+    }
+
+    if (!want_visible)
+    {
+        if (input_shield_visible_)
+        {
+            ::ShowWindow(input_hwnd_, SW_HIDE);
+            input_shield_visible_ = false;
+        }
+        return;
+    }
+
+    const int sx = static_cast<int>(pt.x) - 12;
+    const int sy = static_cast<int>(pt.y) - 12;
+    HWND desktop_anchor =
+        desktop_target_.def_view ? ::GetAncestor(desktop_target_.def_view, GA_ROOT) : nullptr;
+    if (!desktop_anchor)
+        desktop_anchor = desktop_target_.progman;
+
+    const bool ordered = desktop_anchor && (::GetWindow(input_hwnd_, GW_HWNDNEXT) == desktop_anchor);
+    if (!input_shield_visible_ || !ordered)
+    {
+        HWND prev = desktop_anchor ? ::GetWindow(desktop_anchor, GW_HWNDPREV) : nullptr;
+        while (prev && prev == input_hwnd_)
+            prev = ::GetWindow(prev, GW_HWNDPREV);
+        (void)::SetWindowPos(input_hwnd_, prev ? prev : HWND_TOP, sx, sy, 24, 24,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        (void)::UpdateWindow(input_hwnd_);
+        input_shield_visible_ = true;
+        shield_x_ = sx;
+        shield_y_ = sy;
+    }
+    else if (sx != shield_x_ || sy != shield_y_)
+    {
+        (void)::SetWindowPos(input_hwnd_, nullptr, sx, sy, 24, 24,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+        shield_x_ = sx;
+        shield_y_ = sy;
+    }
+}
+
+void Host::Impl::handle_interactive_pointer_button(HWND source_hwnd, bool pressed)
+{
+    if (!wallpaper_ || host_unavailable_)
+        return;
+    drag_pointer_dirty_ = false;
+    POINT pt{};
+    if (!::GetCursorPos(&pt))
+        return;
+    last_polled_cursor_ = pt;
+    forward_gaze_position(pt);
+    const uint64_t now_ms = timestamp_ms();
+    if (pressed)
+    {
+        interactive_button_held_ = true;
+        ::SetCapture(source_hwnd);
+        (void)nekomote_wallpaper_mouse_button(wallpaper_, 0, NEKOMOTE_MOUSE_PRESS, now_ms);
+    }
+    else
+    {
+        const bool was_held = interactive_button_held_;
+        interactive_button_held_ = false;
+        if (::GetCapture() == source_hwnd)
+            ::ReleaseCapture();
+        if (was_held)
+            (void)nekomote_wallpaper_mouse_button(wallpaper_, 0, NEKOMOTE_MOUSE_RELEASE, now_ms);
+        update_input_shield(pt);
+    }
+    wake_if_idle();
+}
+
+void Host::Impl::handle_interactive_wheel(short wheel_delta)
+{
+    if (!wallpaper_ || host_unavailable_ || wheel_delta == 0)
+        return;
+    const double steps = static_cast<double>(wheel_delta) / static_cast<double>(WHEEL_DELTA);
+    (void)nekomote_wallpaper_mouse_scroll(wallpaper_, steps);
+    wake_if_idle();
+}
+
+void Host::Impl::handle_raw_mouse(const RAWMOUSE&)
+{
+    // 高回报率鼠标每秒可产生上千条 WM_INPUT，此处仅置脏标记并在每轮消息泵末尾合并处理一次，消除高频碰撞测试卡顿。
+    raw_mouse_dirty_ = true;
+}
+
+void Host::Impl::flush_coalesced_pointer()
+{
+    if (options_.input != InputMode::interactive || options_.frames != 0 || host_unavailable_ ||
+        !wallpaper_)
+    {
+        raw_mouse_dirty_ = false;
+        return;
+    }
+    POINT pt{};
+    if (!::GetCursorPos(&pt))
+        return;
+    if (!raw_mouse_dirty_ && pt.x == last_polled_cursor_.x && pt.y == last_polled_cursor_.y)
+        return;
+
+    raw_mouse_dirty_ = false;
+    last_pointer_flush_ = Clock::now();
+    last_polled_cursor_ = pt;
+
+    // 全局被动视线跟随：无论鼠标移至桌面、其他应用窗口还是 UI 控件，角色目光均持续跟随。
+    forward_gaze_position(pt);
+
+    const bool inside_monitor = pt.x >= output_.x && pt.x < output_.x + width_ &&
+                                pt.y >= output_.y && pt.y < output_.y + height_;
+    if (options_.mode == HostMode::mascot)
+    {
+        if (inside_monitor)
+            update_mascot_click_through(static_cast<double>(pt.x - output_.x),
+                                        static_cast<double>(pt.y - output_.y));
+    }
+    else
+    {
+        update_input_shield(pt);
+    }
+}
+
+void Host::Impl::update_output_topology()
+{
+    const auto available = query_outputs();
+    const auto it = std::find_if(available.begin(), available.end(),
+                                 [&](const OutputInfo& item) { return item.name == output_.name; });
+    if (it == available.end())
+    {
+        if (output_present_)
+        {
+            std::fprintf(stderr, "[win32] output %s disconnected; waiting for reconnect\n",
+                         output_.name.c_str());
+            output_present_ = false;
+            pointer_inside_ = false;
+            interactive_button_held_ = false;
+            if (wallpaper_)
+                (void)nekomote_wallpaper_pointer_leave(wallpaper_);
+            if (input_hwnd_)
+            {
+                ::ShowWindow(input_hwnd_, SW_HIDE);
+                input_shield_visible_ = false;
+            }
+            if (hwnd_)
+                ::ShowWindow(hwnd_, SW_HIDE);
+            refresh_availability();
+        }
+        next_output_retry_ = Clock::now() + std::chrono::seconds(1);
+        return;
+    }
+
+    const bool recovered = !output_present_;
+    const bool changed = recovered || it->x != output_.x || it->y != output_.y ||
+                         it->width != output_.width || it->height != output_.height;
+    output_ = *it;
+    output_present_ = true;
+
+    if (changed && hwnd_)
+    {
+        width_ = output_.width;
+        height_ = output_.height;
+        if (desktop_attached_ && desktop_target_.parent_hwnd)
+        {
+            POINT pt{output_.x, output_.y};
+            (void)::ScreenToClient(desktop_target_.parent_hwnd, &pt);
+            (void)::SetWindowPos(hwnd_, desktop_target_.insert_after, static_cast<int>(pt.x),
+                                 static_cast<int>(pt.y), width_, height_,
+                                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if (input_hwnd_ && input_shield_visible_)
+            {
+                ::ShowWindow(input_hwnd_, SW_HIDE);
+                input_shield_visible_ = false;
+            }
+        }
+        else if (options_.frames == 0 && options_.capture.empty())
+        {
+            (void)::SetWindowPos(hwnd_, nullptr, output_.x, output_.y, width_, height_,
+                                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        if (wallpaper_ && width_ > 0 && height_ > 0)
+        {
+#if defined(NEKOMOTE_HAS_VULKAN)
+            if (options_.backend == Backend::vulkan && vk_host_.device)
+                (void)vk_host_c_wait_ready(&vk_host_);
+#endif
+            check(nekomote_wallpaper_set_output_size(wallpaper_, width_, height_),
+                  "resize Win32 output");
+        }
+        if (recovered)
+            std::fprintf(stderr, "[win32] output %s reconnected (%dx%d)\n", output_.name.c_str(),
+                         width_, height_);
+        occlusion_dirty_ = true;
+    }
+    refresh_availability();
+}
+
+void Host::Impl::refresh_availability()
+{
+    if (session_monitor_)
+    {
+        const bool was_paused = session_unavailable_;
+        session_unavailable_ = session_monitor_->poll();
+        if (session_unavailable_ != was_paused)
+        {
+            std::fputs(session_unavailable_
+                           ? "[host_session] pause engaged (Win32 lock, sleep or screen-off)\n"
+                           : "[host_session] pause released (Win32 lock, sleep or screen-off)\n",
+                       stderr);
+        }
+    }
+
+    const auto now_check = Clock::now();
+    if (options_.mode == HostMode::wallpaper && options_.frames == 0 && options_.capture.empty())
+    {
+        if (occlusion_dirty_ || now_check >= next_occlusion_poll_)
+        {
+            occlusion_dirty_ = false;
+            next_occlusion_poll_ = now_check + std::chrono::milliseconds(500);
+            const bool was_occluded = output_occluded_;
+            output_occluded_ = !session_unavailable_ && output_present_ && is_output_occluded();
+            if (output_occluded_ != was_occluded)
+            {
+                if (output_occluded_ && input_hwnd_ && input_shield_visible_)
+                {
+                    ::ShowWindow(input_hwnd_, SW_HIDE);
+                    input_shield_visible_ = false;
+                }
+                std::fputs(output_occluded_
+                               ? "[win32] wallpaper occluded by fullscreen/maximized app; pausing render\n"
+                               : "[win32] desktop visible again; resuming render immediately\n",
+                           stderr);
+            }
+        }
+    }
+    else
+    {
+        output_occluded_ = false;
+    }
+
+    const bool unavailable = !output_present_ || session_unavailable_ || output_occluded_;
+    if (!wallpaper_ || host_unavailable_ == unavailable)
+        return;
+
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (options_.backend == Backend::vulkan && vk_host_.device)
+    {
+        (void)vk_host_c_wait_ready(&vk_host_);
+        vk_host_c_set_memory_priority(&vk_host_, unavailable ? 0.1f : 0.75f);
+    }
+#endif
+    host_unavailable_ = unavailable;
+    set_thread_eco_qos(unavailable);
+    check(nekomote_wallpaper_set_output_available(wallpaper_, unavailable ? 0 : 1),
+          "set Win32 host availability");
+    check(nekomote_wallpaper_advance(wallpaper_, 0.0), "flush Win32 availability audio commands");
+    last_frame_ = next_frame_ = Clock::now();
+}
+
+void Host::Impl::capture()
+{
+    if (std::filesystem::exists(options_.capture))
+        throw std::runtime_error("diagnostic capture target already exists: " +
+                                 options_.capture.string());
+    const auto row_bytes = static_cast<std::size_t>(width_) * 3;
+    if (static_cast<std::size_t>(height_) > std::numeric_limits<std::size_t>::max() / row_bytes)
+        throw std::runtime_error("capture dimensions overflow");
+    std::vector<uint8_t> pixels(row_bytes * static_cast<std::size_t>(height_));
+
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (options_.backend == Backend::vulkan)
+    {
+        std::vector<uint8_t> rgba(static_cast<std::size_t>(width_) *
+                                  static_cast<std::size_t>(height_) * 4);
+        if (vk_host_c_capture(&vk_host_, width_, height_, rgba.data()) != 0)
+            throw std::runtime_error("diagnostic Vulkan framebuffer readback failed");
+        for (int y = 0; y < height_; ++y)
+            for (int x = 0; x < width_; ++x)
+            {
+                const auto src =
+                    (static_cast<std::size_t>(y) * static_cast<std::size_t>(width_) +
+                     static_cast<std::size_t>(x)) *
+                    4;
+                const auto dst = static_cast<std::size_t>(height_ - 1 - y) * row_bytes +
+                                 static_cast<std::size_t>(x) * 3;
+                for (std::size_t c = 0; c < 3; ++c)
+                    pixels[dst + c] = static_cast<uint8_t>(
+                        (static_cast<unsigned>(rgba[src + c]) * rgba[src + 3] + 127u) / 255u);
+            }
+    }
+    else
+#endif
+    {
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, width_, height_, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        if (glGetError() != GL_NO_ERROR)
+            throw std::runtime_error("diagnostic OpenGL framebuffer readback failed");
+    }
+
+    FILE* fp = ::_wfopen(options_.capture.c_str(), L"wbx");
+    if (!fp)
+        throw std::runtime_error("cannot create diagnostic capture file: " +
+                                 options_.capture.string());
+    const auto close_file = [](FILE* f) { std::fclose(f); };
+    std::unique_ptr<FILE, decltype(close_file)> stream(fp, close_file);
+    if (std::fprintf(stream.get(), "P6\n%d %d\n255\n", width_, height_) < 0)
+        throw std::runtime_error("cannot write capture PPM header");
+    for (int row = height_ - 1; row >= 0; --row)
+        if (std::fwrite(pixels.data() + static_cast<std::size_t>(row) * row_bytes, 1, row_bytes,
+                        stream.get()) != row_bytes)
+            throw std::runtime_error("cannot write capture PPM pixels");
+    if (std::fclose(stream.release()) != 0)
+        throw std::runtime_error("cannot close capture file");
+}
+
+void Host::Impl::render()
+{
+    const bool live_mode = (options_.frames == 0 && options_.capture.empty());
+    if (live_mode)
+    {
+        const bool desktop_broken =
+            desktop_attached_ &&
+            (!::IsWindow(desktop_target_.progman) || !::IsWindow(desktop_target_.parent_hwnd) ||
+             (desktop_target_.def_view && !::IsWindow(desktop_target_.def_view)) ||
+             (hwnd_ && ::GetParent(hwnd_) != desktop_target_.parent_hwnd));
+        if (!hwnd_ || !::IsWindow(hwnd_) || desktop_broken)
+        {
+            need_desktop_reattach_ = true;
+            recover_desktop_or_graphics(false);
+            return;
+        }
+        const auto check_now = Clock::now();
+        if (desktop_attached_ && desktop_target_.layered_progman && desktop_target_.def_view &&
+            check_now >= next_zorder_check_)
+        {
+            next_zorder_check_ = check_now + std::chrono::seconds(1);
+            // 确保壁纸窗口在 Progman 子窗口层级中始终紧贴 SHELLDLL_DefView 之后、静态壁纸 WorkerW 之前。
+            if (::GetWindow(desktop_target_.def_view, GW_HWNDNEXT) != hwnd_)
+            {
+                (void)::SetWindowPos(hwnd_, desktop_target_.def_view, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                                         SWP_NOSENDCHANGING);
+            }
+        }
+        RECT client_rc{};
+        if (!::GetClientRect(hwnd_, &client_rc) || (client_rc.right - client_rc.left) <= 0 ||
+            (client_rc.bottom - client_rc.top) <= 0)
+        {
+            next_frame_ = Clock::now() + std::chrono::milliseconds(100);
+            return;
+        }
+    }
+
+    // 仅在真正到达下一帧渲染时刻才回收上一帧 GPU 围栏，使上一帧 GPU 渲染与跨显卡拷贝可在帧间隔内与 CPU 异步并行。
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (options_.backend == Backend::vulkan && vk_host_.device &&
+        vk_host_c_wait_ready(&vk_host_) != 0)
+    {
+        if (live_mode)
+        {
+            recover_desktop_or_graphics(true);
+            next_frame_ = Clock::now() + std::chrono::milliseconds(200);
+            return;
+        }
+        throw std::runtime_error("cannot retire Vulkan frame");
+    }
+#endif
+
+    const auto now = Clock::now();
+    const double dt = options_.frames
+                          ? 1.0 / 60.0
+                          : std::min(std::chrono::duration<double>(now - last_frame_).count(),
+                                     0.25);
+    check(nekomote_wallpaper_advance(wallpaper_, dt), "advance wallpaper");
+    const int cur_char = nekomote_wallpaper_current_character(wallpaper_);
+    if (cur_char != last_character_index_)
+    {
+        last_character_index_ = cur_char;
+        update_tray_tooltip();
+    }
+    const bool paused = nekomote_wallpaper_paused(wallpaper_) != 0;
+    if (paused && options_.capture.empty() && !nekomote_wallpaper_needs_render(wallpaper_))
+    {
+        last_frame_ = now;
+        idle_wait_ = true;
+        next_frame_ = now + std::chrono::milliseconds(500);
+        return;
+    }
+    idle_wait_ = false;
+
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (options_.backend == Backend::vulkan)
+    {
+        nekomote_vk_target target{};
+        if (vk_host_c_begin_frame(&vk_host_, width_, height_, options_.capture.empty() ? 1 : 0,
+                                  &target) != 0)
+        {
+            if (live_mode)
+            {
+                recover_desktop_or_graphics(false);
+                next_frame_ = Clock::now() + std::chrono::milliseconds(100);
+                return;
+            }
+            throw std::runtime_error("cannot begin Vulkan frame");
+        }
+        check(nekomote_wallpaper_set_vk_target(wallpaper_, target), "set Vulkan target");
+    }
+#endif
+
+    check(nekomote_wallpaper_render_frame(wallpaper_), "render wallpaper");
+    check(nekomote_wallpaper_render_ui(wallpaper_, static_cast<float>(dt)), "render controls");
+
+    if (!options_.capture.empty() && rendered_frames_ + 1 == options_.frames)
+        capture();
+
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (options_.backend == Backend::vulkan)
+    {
+        if (vk_host_c_present(&vk_host_) < 0)
+        {
+            if (live_mode)
+            {
+                recover_desktop_or_graphics(true);
+                next_frame_ = Clock::now() + std::chrono::milliseconds(200);
+                return;
+            }
+            throw std::runtime_error("cannot present Vulkan frame");
+        }
+    }
+    else
+#endif
+    {
+        (void)::SwapBuffers(dc_);
+    }
+
+    ++rendered_frames_;
+    last_frame_ = now;
+    const int fps = nekomote_wallpaper_fps_limit(wallpaper_);
+    if (fps < 0)
+        throw std::runtime_error("invalid wallpaper FPS limit");
+    if (fps > 0)
+    {
+        const auto period = std::chrono::duration_cast<Clock::duration>(
+            std::chrono::duration<double>(1.0 / static_cast<double>(fps)));
+        next_frame_ += period;
+        const auto finished_now = Clock::now();
+        if (next_frame_ <= finished_now)
+            next_frame_ = finished_now + period;
+    }
+    else
+    {
+        next_frame_ = now;
+    }
+    if (options_.frames && rendered_frames_ >= options_.frames)
+        closed_ = true;
+}
+
+void Host::Impl::run()
+{
+    if (!acquire_single_instance())
+        return;
+
+    apply_saved_panel_preferences();
+
+    if (!options_.list_outputs && options_.backend == Backend::opengl)
+        nekomote::host_gpu::prepare_opengl(options_.gpu);
+
+    select_initial_output();
+    if (options_.list_outputs)
+        return;
+
+    active_instance_ = this;
+    create_control_window();
+    create_window();
+    initialize_wallpaper();
+    register_raw_input();
+    install_occlusion_hooks();
+    setup_tray_icon();
+
+    if (options_.frames == 0)
+    {
+        frame_timer_ = ::CreateWaitableTimerExW(
+            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!frame_timer_)
+            frame_timer_ = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
+
+    if (options_.pause_on_session_events && options_.frames == 0)
+        session_monitor_ = std::make_unique<nekomote::host_session::Monitor>();
+
+    last_frame_ = next_frame_ = Clock::now();
+    while (!closed_ && !g_stop_requested.load(std::memory_order_acquire))
+    {
+        MSG msg{};
+        for (std::size_t count = 0; count < 1024 && ::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE);
+             ++count)
+        {
+            if (msg.message == WM_QUIT)
+            {
+                closed_ = true;
+                break;
+            }
+            ::TranslateMessage(&msg);
+            ::DispatchMessageW(&msg);
+            if (closed_)
+                break;
+        }
+        if (closed_ || g_stop_requested.load(std::memory_order_acquire))
+            break;
+
+        if (need_desktop_reattach_ ||
+            (!wallpaper_ && options_.frames == 0 && options_.capture.empty()))
+            recover_desktop_or_graphics(wallpaper_ == nullptr);
+
+        if (!output_present_ && Clock::now() >= next_output_retry_)
+            update_output_topology();
+        refresh_availability();
+
+        if (!host_unavailable_ && !interactive_button_held_ && raw_mouse_dirty_ &&
+            (Clock::now() - last_pointer_flush_) >= std::chrono::milliseconds(4))
+            flush_coalesced_pointer();
+
+        tick_frame_if_due();
+        if (!closed_ && options_.frames == 0)
+            poll_ui_hardware_requests();
+
+        if (closed_ || ::PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE))
+            continue;
+
+        if (!host_unavailable_ && frame_timer_)
+        {
+            const auto remaining_ns =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(next_frame_ - Clock::now())
+                    .count();
+            if (remaining_ns > 600000)
+            {
+                const auto clamped_ns = std::min<std::int64_t>(remaining_ns, 250'000'000LL);
+                LARGE_INTEGER due{};
+                due.QuadPart = -(clamped_ns / 100);
+                if (::SetWaitableTimer(frame_timer_, &due, 0, nullptr, nullptr, FALSE))
+                {
+                    (void)::MsgWaitForMultipleObjectsEx(1, &frame_timer_, 250u, QS_ALLINPUT,
+                                                        MWMO_INPUTAVAILABLE);
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        const auto wait_ms =
+            std::chrono::ceil<std::chrono::milliseconds>(next_frame_ - Clock::now()).count();
+        const DWORD timeout = !host_unavailable_
+                                  ? static_cast<DWORD>(std::clamp<std::int64_t>(wait_ms, 0, 250))
+                                  : 500u;
+        if (timeout > 0)
+            (void)::MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
+
+void Host::Impl::wake_if_idle() noexcept
+{
+    if (idle_wait_)
+        next_frame_ = Clock::now();
+}
+
+void Host::Impl::tick_frame_if_due()
+{
+    if (!wallpaper_)
+        return;
+    if (idle_wait_ &&
+        (nekomote_wallpaper_needs_render(wallpaper_) || !nekomote_wallpaper_paused(wallpaper_)))
+        next_frame_ = Clock::now();
+
+    constexpr auto kTimerEarlyWakeMargin = std::chrono::microseconds(600);
+    if (!host_unavailable_ && width_ > 0 && height_ > 0 &&
+        (Clock::now() + kTimerEarlyWakeMargin) >= next_frame_)
+    {
+        if (interactive_button_held_)
+        {
+            if (drag_pointer_dirty_)
+            {
+                drag_pointer_dirty_ = false;
+                POINT pt{};
+                if (::GetCursorPos(&pt))
+                {
+                    last_polled_cursor_ = pt;
+                    forward_gaze_position(pt);
+                }
+            }
+        }
+        else
+        {
+            flush_coalesced_pointer();
+        }
+        render();
+    }
+}
+
+Host::Host(Options options) : impl_(std::make_unique<Impl>(std::move(options))) {}
+Host::~Host() = default;
+void Host::run()
+{
+    impl_->run();
+}
+} // namespace nekomote::win32
