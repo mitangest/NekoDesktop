@@ -23,17 +23,17 @@
 
 ---
 
-## 运行目录结构（便携式外置资源）
+## 运行目录结构（双私有仓库：代码库 + 外置资源库）
 
 > [!IMPORTANT]
-> 本代码仓库**不包含** `assets` 资源文件夹（已在 `.gitignore` 中排除）。`assets` 资源包体积较大且独立更新维护，部署运行时只需将其放在 `NekoMote.exe` 同级目录即可自动识别。
+> 本代码仓库**不包含** `assets` 资源文件夹（已在 `.gitignore` 中排除）。`assets` 资源目录托管于**独立的 GitHub 私有仓库**，部署时直接克隆至 `NekoMote.exe` 同级的 `assets` 目录即可自动识别，实现代码与大体积素材解耦维护。
 
 标准部署目录（例如 `D:\MFiles\NekoDesktop`）结构如下：
 
 ```text
 NekoDesktop/
 ├── NekoMote.exe              # 编译产出的单文件主程序（双击一键启动，无黑框）
-├── assets/                   # 外置资源目录（单独打包放入，支持随时更新角色与背景）
+├── assets/                   # 外置资源目录（独立 Git 私有仓库，支持直接 git pull / git push 更新资源）
 │   ├── characters/           # 角色模型 (.nkm)、会话配置 (.nks.json) 与语音 (.flac)
 │   ├── backgrounds/          # 静态背景 (.png) 与分时段动态背景 (dynamic/)
 │   └── icons/                # 浮动控制按钮与托盘图标 (toggle.png)
@@ -42,7 +42,7 @@ NekoDesktop/
     └── win32.panel.json      # 面板偏好持久化（当前角色、背景、位置缩放、音量、屏幕、显卡等）
 ```
 
-详细资源包规范与新增角色/背景流程请参阅 **[外置资源目录与更新指南](docs/assets-guide.md)**。
+详细资源包规范、独立资源库克隆同步与新增角色/背景流程请参阅 **[外置资源目录与更新指南](docs/assets-guide.md)**。
 
 ---
 

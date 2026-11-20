@@ -1,8 +1,8 @@
-# 外置 `assets` 资源目录与更新指南
+# 外置 `assets` 资源仓库与更新指南
 
 > [!IMPORTANT]
-> **资源与代码分离原则**：本 Git 仓库仅管理引擎源码，**不保留、不跟踪** `assets/` 资源文件夹（已在 `.gitignore` 中配置忽略）。
-> `assets/` 文件夹请单独打包备份（如压缩包或网盘备份），实际运行时放在 `NekoMote.exe` 同级目录（例如 `D:\MFiles\NekoDesktop\assets`）即可零参数自动识别，后续新增或替换角色/背景无需重新编译主程序。
+> **双私有仓库分离原则**：引擎代码仓库仅管理 C/C++ 源码与构建脚本（已在 `.gitignore` 中忽略 `assets/`）；全部角色与背景资源独立托管在**第二个 GitHub 私有仓库**（直接对应本地运行目录 `D:\MFiles\NekoDesktop\assets`）。
+> 这种双仓架构使改代码无需重传 `800 MB` 素材、更替角色/背景无需重编 `NekoMote.exe`，换新电脑只需将资源仓库直接 `git clone` 到 `NekoMote.exe` 同级的 `assets` 目录即可一键运行。
 
 ---
 
@@ -113,11 +113,24 @@ assets/
 
 ---
 
-## 3. 如何日常更新外置 `assets`
+## 3. 日常更新外置 `assets` 与 Git 私有库同步
+
+`D:\MFiles\NekoDesktop\assets` 本身即是一个独立的 Git 仓库（内含 `.gitattributes` 为 `.png`/`.flac`/`.nkm` 禁用冗余 delta 压缩，单文件均 `< 4 MB` 无需开启 Git LFS）：
 
 - **新增静态背景**：直接将 `.png` 图片放入 `D:\MFiles\NekoDesktop\assets\backgrounds\`，如需自定义中文名则在 `background.json` 添加一行映射，重启 `NekoMote.exe` 即出现在“切换背景”列表中。
 - **新增或替换角色变体**：将包含 `model.nkm`、`session.nks.json` 及配套纹理的文件夹放入 `assets\characters\<分组ID>\<变体ID>\`，重启 `NekoMote.exe` 自动加载。
-- **自定义面板与托盘图标**：替换 `assets\icons\toggle.png`（推荐 `64×64` 或 `128×128` 带透明通道的 RGBA PNG）。
+- **自定义面板与托盘图标**：替换 `assets\icons\toggle.png`（推荐 `64×64` 或 `128×64` 以上带透明通道的 RGBA PNG）。
+- **提交并推送资源更新**：
+  ```powershell
+  cd D:\MFiles\NekoDesktop\assets
+  git add -A
+  git commit -m "feat: 更新角色或背景资源"
+  git push
+  ```
+- **在新电脑一键克隆部署资源目录**：
+  ```powershell
+  git clone --depth 1 https://github.com/<你的用户名>/<资源私有仓库名>.git D:\MFiles\NekoDesktop\assets
+  ```
 
 ---
 
