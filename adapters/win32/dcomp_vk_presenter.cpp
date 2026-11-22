@@ -531,7 +531,7 @@ struct DCompVkPresenter::Impl
         scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         scd.SampleDesc.Count = 1;
         scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        scd.BufferCount = 4;
+        scd.BufferCount = 3;
         scd.Scaling = DXGI_SCALING_STRETCH;
         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         scd.AlphaMode =
@@ -1053,6 +1053,16 @@ void DCompVkPresenter::init(HWND hwnd, std::string_view pci_selector, bool trans
                                                  reinterpret_cast<void**>(&p.d3d_ctx4))) ||
                 !p.d3d_device5 || !p.d3d_ctx4)
                 throw std::runtime_error("cannot query ID3D11Device5 / ID3D11DeviceContext4");
+
+            IDXGIDevice1* dxgi_dev1 = nullptr;
+            if (SUCCEEDED(p.d3d_device->QueryInterface(__uuidof(IDXGIDevice1),
+                                                       reinterpret_cast<void**>(&dxgi_dev1))) &&
+                dxgi_dev1)
+            {
+                // 将跨适配器翻转队列上限收敛至 1，防止高刷 (>60Hz) 下多帧积压引发突发式呈现等待导致帧率抖动。
+                (void)dxgi_dev1->SetMaximumFrameLatency(1);
+                dxgi_dev1->Release();
+            }
 
             if (FAILED(p.d3d_device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED,
                                                   __uuidof(ID3D11Fence),

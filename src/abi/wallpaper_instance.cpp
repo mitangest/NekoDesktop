@@ -335,6 +335,7 @@ void WallpaperInstance::reset_gpu_resources()
     last_render_width_ = 0;
     last_render_height_ = 0;
     hit_bbox_revision_ = 0;
+    subtick_.reset();
 }
 
 nekomote_error WallpaperInstance::load_initial()
@@ -483,6 +484,7 @@ void WallpaperInstance::finish_candidate_gpu(const application::CandidateCpu& ca
     last_render_width_ = 0;
     last_render_height_ = 0;
     hit_bbox_revision_ = 0;
+    subtick_.reset();
 }
 
 void WallpaperInstance::retire_audio_device() noexcept
@@ -753,6 +755,84 @@ nekomote_error WallpaperInstance::check_session()
     return ok_or_set(status);
 }
 
+RenderFrame WallpaperInstance::interpolate_character_frame(
+    const application::SessionInstance* inst, RenderFrame raw)
+{
+    const int fps = controller_.config().fps;
+    const bool high_fps_live = !paused_ && !minimized_ && !output_unavailable_ &&
+                               controller_cfg_.seed == 0 && (fps == 0 || fps > 60);
+    if (!inst || !high_fps_live || raw.vertices.empty())
+    {
+        subtick_.reset();
+        return raw;
+    }
+
+    const std::uint64_t tick = inst->playback().tick_count();
+    if (!subtick_.initialized || subtick_.session != inst ||
+        raw.vertices.size() != subtick_.curr_vertices.size())
+    {
+        subtick_.session = inst;
+        subtick_.last_tick = tick;
+        subtick_.last_source_revision = raw.revision;
+        subtick_.prev_vertices.assign(raw.vertices.begin(), raw.vertices.end());
+        subtick_.curr_vertices = subtick_.prev_vertices;
+        subtick_.blended_vertices.resize(raw.vertices.size());
+        subtick_.initialized = true;
+    }
+    else if (tick != subtick_.last_tick)
+    {
+        if (tick == subtick_.last_tick + 1)
+        {
+            std::swap(subtick_.prev_vertices, subtick_.curr_vertices);
+            subtick_.curr_vertices.assign(raw.vertices.begin(), raw.vertices.end());
+        }
+        else
+        {
+            subtick_.prev_vertices.assign(raw.vertices.begin(), raw.vertices.end());
+            subtick_.curr_vertices = subtick_.prev_vertices;
+        }
+        subtick_.last_tick = tick;
+        subtick_.last_source_revision = raw.revision;
+    }
+    else if (raw.revision != subtick_.last_source_revision)
+    {
+        // 非 60Hz tick 触发的几何修订（如用户实时拖拽、滚轮缩放或重置适配）立即对齐零延迟响应。
+        subtick_.prev_vertices.assign(raw.vertices.begin(), raw.vertices.end());
+        subtick_.curr_vertices = subtick_.prev_vertices;
+        subtick_.last_source_revision = raw.revision;
+    }
+
+    const float alpha = inst->playback().subtick_alpha();
+    const float inv = 1.0f - alpha;
+    const std::size_t n = subtick_.curr_vertices.size();
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        const auto& a = subtick_.prev_vertices[i];
+        const auto& b = subtick_.curr_vertices[i];
+        if (a.u == b.u && a.v == b.v)
+        {
+            subtick_.blended_vertices[i] = {
+                a.x * inv + b.x * alpha,
+                a.y * inv + b.y * alpha,
+                b.u,
+                b.v,
+                {a.color[0] * inv + b.color[0] * alpha, a.color[1] * inv + b.color[1] * alpha,
+                 a.color[2] * inv + b.color[2] * alpha, a.color[3] * inv + b.color[3] * alpha}};
+        }
+        else
+        {
+            // 离散表情贴图切换（UV 跳变）直接吸附至当前帧，避免跨空白表情区间产生重影。
+            subtick_.blended_vertices[i] = b;
+        }
+    }
+
+    RenderFrame blended = raw;
+    blended.vertices = subtick_.blended_vertices;
+    blended.producer = subtick_.producer;
+    blended.revision = ++subtick_.synthetic_revision;
+    return blended;
+}
+
 nekomote_error WallpaperInstance::render_frame()
 {
     if (!initialized_)
@@ -792,9 +872,14 @@ nekomote_error WallpaperInstance::render_frame()
     const float cx = static_cast<float>(w) * .5f;
     const float cy = static_cast<float>(h) * .5f;
 
+    const RenderFrame current_frame =
+        in_crossfade ? controller_.current_instance()->frame()
+                     : interpolate_character_frame(controller_.current_instance(),
+                                                   controller_.current_instance()->frame());
+
     if (backend_ == WallpaperBackend::OpenGL)
     {
-        renderer_->prepare(controller_.current_instance()->frame());
+        renderer_->prepare(current_frame);
         if (in_crossfade)
         {
             controller_.previous_instance()->prepare_frame();
@@ -846,7 +931,7 @@ nekomote_error WallpaperInstance::render_frame()
             set_error(NEKOMOTE_ERROR_RENDERER, "Vulkan target not set before render_frame");
             return NEKOMOTE_ERROR_RENDERER;
         }
-        vk_renderer_->prepare(controller_.current_instance()->frame());
+        vk_renderer_->prepare(current_frame);
         if (in_crossfade)
         {
             controller_.previous_instance()->prepare_frame();

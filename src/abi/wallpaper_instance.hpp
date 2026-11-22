@@ -142,6 +142,8 @@ class WallpaperInstance
     void handle_switch_poll();
     void handle_background_poll();
     nekomote_error check_session();
+    RenderFrame interpolate_character_frame(const application::SessionInstance* inst,
+                                            RenderFrame raw);
 
     render_gl::GlLoader loader_;
     application::WallpaperController controller_;
@@ -204,6 +206,26 @@ class WallpaperInstance
     mutable float hit_max_x_{0.0f};
     mutable float hit_min_y_{0.0f};
     mutable float hit_max_y_{0.0f};
+    struct SubtickInterpolator
+    {
+        const application::SessionInstance* session{nullptr};
+        std::uint64_t last_tick{0};
+        std::uint64_t last_source_revision{0};
+        std::uint64_t synthetic_revision{1};
+        std::shared_ptr<const FrameProducer> producer = std::make_shared<FrameProducer>();
+        std::vector<RenderVertex> prev_vertices;
+        std::vector<RenderVertex> curr_vertices;
+        std::vector<RenderVertex> blended_vertices;
+        bool initialized{false};
+
+        void reset() noexcept
+        {
+            session = nullptr;
+            initialized = false;
+            last_tick = 0;
+            last_source_revision = 0;
+        }
+    } subtick_;
     std::string error_string_;
 };
 

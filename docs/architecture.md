@@ -64,7 +64,7 @@ flowchart TD
 ### 2.3 零内核唤醒风暴的全局目光跟随
 
 - 严禁注册 `RIDEV_INPUTSINK`（`WM_INPUT`）或对象级 `EVENT_OBJECT_LOCATIONCHANGE` 全局钩子——否则 1000Hz–8000Hz 电竞鼠标每次移动都会触发上千次 `win32k` 内核跨进程回调与 `dwm.exe` 合成锁抢占。
-- 宿主严格按照目标帧率周期（使用 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` 亚毫秒级等待定时器，待机降频期间每 `40 ms` 低频轮询）在每帧推进前同步调用一次 `GetCursorPos` 更新全局视线坐标与悬停命中测试；拖拽角色或控件期间的 `WM_MOUSEMOVE` 同样合并至帧定时器到期时统一处理，确保帧率严格锁定在目标上限（“无限制”档位自动对齐目标显示器物理刷新率，如 `180 Hz`）。
+- **宿主按目标帧率周期精准控帧**：活跃渲染期间显式关闭 Windows 11 非前台 GUI 进程的 `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`（防止系统将 `> 64 Hz` 定时器强行合并至 `15.625 ms` 节拍），配合 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + 末尾 `350 µs` 轻量自旋卡点与 E-mote 余数保相算法（`finished_now - (behind % period) + period`），在帧推进前同步调用一次 `GetCursorPos` 更新视线与命中测试（“无限制”档位自动对齐目标屏幕物理刷新率，如 `180 Hz`）；当帧率设为 `> 60 FPS` 时，自动启用 60Hz 作者帧亚帧顶点线性插值（离散贴图 UV 跳变自动吸附），零额外贝塞尔求值开销呈现真 120Hz/180Hz 丝滑动画并消除奇偶帧耗时抖动。
 
 ---
 

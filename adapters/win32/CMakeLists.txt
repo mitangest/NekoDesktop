@@ -20,6 +20,7 @@ target_link_libraries(nekomote_win32
         gdi32
         shell32
         user32
+        winmm
         nekomote_warnings)
 
 if(MINGW)

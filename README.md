@@ -16,7 +16,7 @@
   - **WDDM 硬件跨卡翻转呈现（`DCompVkPresenter`）**：通过 `VK_KHR_external_memory_win32` 与共享硬件时间轴围栏直通 `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DirectComposition`（配合 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT` 零 GDI 重定向窗口），在混合显卡笔记本上直接启用 WDDM 硬件跨适配器扫描输出（CASO），根治独显滑动鼠标卡顿。
 - **极致低占用与智能遮挡暂停**
   - **全屏/最大化应用自动暂停**：基于低频系统级 `SetWinEventHook` + `DWMWA_CLOAKED` + `SHQueryUserNotificationState` 监测目标屏幕遮挡，全屏游戏或最大化窗口遮挡桌面时自动降至 **0 GPU / 0 CPU** 暂停渲染并切入 Windows 11 `EcoQoS` 能效模式，任务栏托盘菜单等系统局部弹层不误停；最小化或 `Win+D` 回到桌面瞬间零延迟恢复。
-  - **亚毫秒高精度帧率锁相**：解耦上一帧 Vulkan 围栏等待与输入循环，配合 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` 高精度帧定时器、3 组异步共享纹理槽位及目标屏幕物理刷新率（如 `180 Hz`）自动封顶，帧时间平稳丝滑。
+  - **高刷新率（120Hz / 180Hz）稳帧锁相与亚帧插值**：针对 Windows 11 对非前台壁纸进程默认启用 `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` 导致 `> 60 FPS` 被合并至 `64 Hz` 的系统限制，活跃渲染时显式解除时钟节流并结合 E-mote 余数保相算法、末尾 `350 µs` 精确锁相与 DXGI `SetMaximumFrameLatency(1)` 稳定锁帧；`> 60 FPS` 模式下自动启用 60Hz 作者帧亚帧顶点插值，零额外网格变形开销呈现真高刷丝滑动作。
   - **按需内存语音解码与实时音频保护**：角色语音库常驻保留压缩态内存 FLAC 字节流与预计算口型 RMS，由注册了 Windows MMCSS（`Pro Audio`）实时优先级的原生 `WASAPI` 事件驱动线程在播放时零磁盘 I/O 按需解码、播完即释，降低约 `45–60 MB` 常驻内存并杜绝音频破音卡顿。
 - **内置纯中文交互面板与系统托盘**
   - 支持多角色分组切换（含平滑跨角色淡入淡出）、静态与分时段动态背景切换、音量与静音调节、位置锁定、帧率上限（30 / 60 / 120 / 无限制）、帧率监测浮层、**多显示器实时切换**、**多显卡（核显/独显）实时热切换**及一键优雅退出。

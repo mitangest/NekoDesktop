@@ -392,6 +392,12 @@ std::uint64_t PlaybackInstance::tick_count() const noexcept
 {
     return impl_->ticks;
 }
+float PlaybackInstance::subtick_alpha() const noexcept
+{
+    if (impl_->faulted || impl_->state == PlaybackState::Paused)
+        return 0.0f;
+    return static_cast<float>(std::clamp(impl_->accumulator * kAuthorHz, 0.0, 1.0));
+}
 std::span<const GeometryPrimitive> PlaybackInstance::frame_primitives() const noexcept
 {
     return impl_->frame_ready && !impl_->faulted ? impl_->geometry.primitives()

@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <GL/gl.h>
+#include <mmsystem.h>
 #include <shellapi.h>
 
 #if defined(NEKOMOTE_HAS_VULKAN)
@@ -713,8 +714,10 @@ HICON create_tray_hicon(const std::string& assets_dir)
     return ::LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(32512)));
 }
 
-// 仅在壁纸被遮挡/锁屏暂停期间开启 Windows 11 EcoQoS 线程能效模式，恢复桌面时立即切回正常高性能调度。
-void set_thread_eco_qos(bool enable) noexcept
+// 动态壁纸窗口挂载于 Progman 下永不持有前台焦点；Windows 11 默认会对非前台 GUI 进程开启
+// PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION (0x4) 与 EXECUTION_SPEED (0x1)，将高于 64Hz 的等待定时器
+// 强行合并至 15.625ms 系统时钟节拍导致 >60 FPS 剧烈抖动。活跃渲染期间显式解除节流并启用 1ms 时钟，遮挡暂停时恢复 EcoQoS 省电。
+void set_process_and_thread_power_qos(bool eco_mode) noexcept
 {
     struct PowerThrottlingState
     {
@@ -722,27 +725,60 @@ void set_thread_eco_qos(bool enable) noexcept
         ULONG control_mask;
         ULONG state_mask;
     };
-    using PfnSetThreadInformation = BOOL(WINAPI*)(HANDLE, int, void*, DWORD);
-    static const PfnSetThreadInformation fn = []() noexcept -> PfnSetThreadInformation
+    using PfnSetInfo = BOOL(WINAPI*)(HANDLE, int, void*, DWORD);
+    static const PfnSetInfo set_proc_fn = []() noexcept -> PfnSetInfo
+    {
+        HMODULE k32 = ::GetModuleHandleW(L"kernel32.dll");
+        if (!k32)
+            return nullptr;
+        FARPROC raw = ::GetProcAddress(k32, "SetProcessInformation");
+        PfnSetInfo resolved = nullptr;
+        if (raw)
+            std::memcpy(&resolved, &raw, sizeof(resolved));
+        return resolved;
+    }();
+    static const PfnSetInfo set_thread_fn = []() noexcept -> PfnSetInfo
     {
         HMODULE k32 = ::GetModuleHandleW(L"kernel32.dll");
         if (!k32)
             return nullptr;
         FARPROC raw = ::GetProcAddress(k32, "SetThreadInformation");
-        PfnSetThreadInformation resolved = nullptr;
+        PfnSetInfo resolved = nullptr;
         if (raw)
             std::memcpy(&resolved, &raw, sizeof(resolved));
         return resolved;
     }();
-    if (!fn)
-        return;
-    constexpr int kThreadPowerThrottling = 4;
-    constexpr ULONG kPowerThrottlingCurrentVersion = 1u;
+
+    constexpr int kPowerThrottlingInfoClass = 4;
+    constexpr ULONG kPowerThrottlingVersion = 1u;
     constexpr ULONG kExecutionSpeedMask = 0x1u;
-    PowerThrottlingState state{kPowerThrottlingCurrentVersion, kExecutionSpeedMask,
-                               enable ? kExecutionSpeedMask : 0u};
-    (void)fn(::GetCurrentThread(), kThreadPowerThrottling, &state,
-             static_cast<DWORD>(sizeof(state)));
+    constexpr ULONG kIgnoreTimerResolutionMask = 0x4u;
+
+    if (set_proc_fn)
+    {
+        const ULONG full_mask = kExecutionSpeedMask | kIgnoreTimerResolutionMask;
+        PowerThrottlingState proc_state{kPowerThrottlingVersion, full_mask,
+                                        eco_mode ? full_mask : 0u};
+        if (!set_proc_fn(::GetCurrentProcess(), kPowerThrottlingInfoClass, &proc_state,
+                         static_cast<DWORD>(sizeof(proc_state))))
+        {
+            PowerThrottlingState fallback{kPowerThrottlingVersion, kExecutionSpeedMask,
+                                          eco_mode ? kExecutionSpeedMask : 0u};
+            (void)set_proc_fn(::GetCurrentProcess(), kPowerThrottlingInfoClass, &fallback,
+                              static_cast<DWORD>(sizeof(fallback)));
+        }
+    }
+    if (set_thread_fn)
+    {
+        PowerThrottlingState thr_state{kPowerThrottlingVersion, kExecutionSpeedMask,
+                                       eco_mode ? kExecutionSpeedMask : 0u};
+        (void)set_thread_fn(::GetCurrentThread(), kPowerThrottlingInfoClass, &thr_state,
+                            static_cast<DWORD>(sizeof(thr_state)));
+    }
+    (void)::SetPriorityClass(::GetCurrentProcess(),
+                             eco_mode ? NORMAL_PRIORITY_CLASS : ABOVE_NORMAL_PRIORITY_CLASS);
+    (void)::SetThreadPriority(::GetCurrentThread(),
+                              eco_mode ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_ABOVE_NORMAL);
 }
 
 // 判断窗口是否属于 Windows Shell / 任务栏飞出面板 / 输入法等半透明或局部系统宿主进程。
@@ -832,7 +868,7 @@ class Host::Impl
 
     ~Impl()
     {
-        set_thread_eco_qos(false);
+        apply_runtime_qos(true, true);
         uninstall_occlusion_hooks();
         if (active_instance_ == this)
             active_instance_ = nullptr;
@@ -916,6 +952,7 @@ class Host::Impl
     void handle_interactive_wheel(short wheel_delta);
     void update_output_topology();
     void refresh_availability();
+    void apply_runtime_qos(bool eco_mode, bool shutting_down = false) noexcept;
     void wake_if_idle() noexcept;
     void tick_frame_if_due();
     void render();
@@ -956,6 +993,7 @@ class Host::Impl
     bool drag_pointer_dirty_ = false;
     bool modal_menu_open_ = false;
     bool host_unavailable_ = false;
+    bool high_res_timer_active_ = false;
     bool idle_wait_ = false;
     bool pointer_inside_ = false;
     bool interactive_button_held_ = false;
@@ -2613,11 +2651,31 @@ void Host::Impl::refresh_availability()
         (void)vk_presenter_.wait_ready();
 #endif
     host_unavailable_ = unavailable;
-    set_thread_eco_qos(unavailable);
+    apply_runtime_qos(unavailable);
     check(nekomote_wallpaper_set_output_available(wallpaper_, unavailable ? 0 : 1),
           "set Win32 host availability");
     check(nekomote_wallpaper_advance(wallpaper_, 0.0), "flush Win32 availability audio commands");
     last_frame_ = next_frame_ = Clock::now();
+}
+
+void Host::Impl::apply_runtime_qos(bool eco_mode, bool shutting_down) noexcept
+{
+    if (eco_mode || shutting_down)
+    {
+        if (high_res_timer_active_)
+        {
+            (void)::timeEndPeriod(1);
+            high_res_timer_active_ = false;
+        }
+    }
+    else if (!high_res_timer_active_ && options_.frames == 0 && options_.capture.empty())
+    {
+        if (::timeBeginPeriod(1) == TIMERR_NOERROR)
+            high_res_timer_active_ = true;
+    }
+
+    if (!shutting_down && options_.frames == 0 && options_.capture.empty())
+        set_process_and_thread_power_qos(eco_mode);
 }
 
 void Host::Impl::capture()
@@ -2810,8 +2868,14 @@ void Host::Impl::render()
             std::chrono::duration<double>(1.0 / static_cast<double>(effective_fps)));
         next_frame_ += period;
         const auto finished_now = Clock::now();
-        if (next_frame_ <= finished_now)
-            next_frame_ = finished_now + period;
+        // 对齐 E-mote (emoteplayer.js) 的余数保相节流算法：单帧轻微超时不丢弃下一拍相位，
+        // 仅当落后超过整整一帧周期时才按周期取模对齐，彻底消除 >60 FPS 偶发微超时被腰斩至半帧率的问题。
+        if (finished_now > next_frame_)
+        {
+            const auto behind = finished_now - next_frame_;
+            if (behind >= period)
+                next_frame_ = finished_now - (behind % period) + period;
+        }
     }
     else
     {
@@ -2836,6 +2900,7 @@ void Host::Impl::run()
         return;
 
     active_instance_ = this;
+    apply_runtime_qos(false);
     create_control_window();
     create_window();
     initialize_wallpaper();
@@ -2910,16 +2975,45 @@ void Host::Impl::run()
             const auto remaining_ns =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(target_wake - now_wait)
                     .count();
-            if (remaining_ns > 100000)
+            constexpr std::int64_t kSpinLeadNs = 350'000;
+            if (idle_wait_)
             {
-                const auto clamped_ns = std::min<std::int64_t>(remaining_ns, 250'000'000LL);
+                if (remaining_ns > 100'000)
+                {
+                    const auto clamped_ns = std::min<std::int64_t>(remaining_ns, 250'000'000LL);
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -(clamped_ns / 100);
+                    if (::SetWaitableTimer(frame_timer_, &due, 0, nullptr, nullptr, FALSE))
+                    {
+                        (void)::MsgWaitForMultipleObjectsEx(1, &frame_timer_, 250u,
+                                                            kFrameWaitWakeMask,
+                                                            MWMO_INPUTAVAILABLE);
+                    }
+                }
+                continue;
+            }
+            if (remaining_ns > kSpinLeadNs + 150'000)
+            {
+                const auto sleep_ns =
+                    std::min<std::int64_t>(remaining_ns - kSpinLeadNs, 250'000'000LL);
                 LARGE_INTEGER due{};
-                due.QuadPart = -(clamped_ns / 100);
+                due.QuadPart = -(sleep_ns / 100);
                 if (::SetWaitableTimer(frame_timer_, &due, 0, nullptr, nullptr, FALSE))
                 {
                     (void)::MsgWaitForMultipleObjectsEx(1, &frame_timer_, 250u, kFrameWaitWakeMask,
                                                         MWMO_INPUTAVAILABLE);
                     continue;
+                }
+            }
+            else if (remaining_ns > 0)
+            {
+                // 最后 <= 0.5ms 使用轻量 PAUSE 指令精确卡点对齐目标帧时刻，彻底消除内核调度唤醒尾差。
+                while (Clock::now() < target_wake)
+                {
+                    if (HIWORD(::GetQueueStatus(kFrameWaitWakeMask)) != 0 ||
+                        g_stop_requested.load(std::memory_order_relaxed))
+                        break;
+                    YieldProcessor();
                 }
             }
             continue;
@@ -2952,9 +3046,7 @@ void Host::Impl::tick_frame_if_due()
         (nekomote_wallpaper_needs_render(wallpaper_) || !nekomote_wallpaper_paused(wallpaper_)))
         next_frame_ = Clock::now();
 
-    constexpr auto kTimerEarlyWakeMargin = std::chrono::microseconds(600);
-    if (!host_unavailable_ && width_ > 0 && height_ > 0 &&
-        (Clock::now() + kTimerEarlyWakeMargin) >= next_frame_)
+    if (!host_unavailable_ && width_ > 0 && height_ > 0 && Clock::now() >= next_frame_)
     {
         if (interactive_button_held_)
         {
