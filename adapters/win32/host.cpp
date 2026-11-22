@@ -1627,6 +1627,7 @@ class Host::Impl
     bool pointer_inside_ = false;
     bool interactive_button_held_ = false;
     bool mascot_transparent_input_ = false;
+    bool force_vk_layer_refresh_ = true;
     int last_character_index_ = -1;
     POINT last_polled_cursor_{-32000, -32000};
 
@@ -2321,6 +2322,7 @@ void Host::Impl::recover_desktop_or_graphics(bool force_full_rebuild) noexcept
                 need_desktop_reattach_ = false;
                 idle_wait_ = false;
                 occlusion_dirty_ = true;
+                force_vk_layer_refresh_ = true;
                 last_frame_ = next_frame_ = Clock::now();
                 std::fputs(
                     "[win32] recovered desktop window and DirectComposition visual seamlessly\n",
@@ -2581,6 +2583,7 @@ void Host::Impl::switch_output(const std::string& output_name)
               "switch Win32 display output");
     sync_host_choices_to_ui();
     occlusion_dirty_ = true;
+    force_vk_layer_refresh_ = true;
     refresh_availability();
     next_frame_ = Clock::now();
     std::fprintf(stderr, "[win32] switched output=%s geometry=%dx%d+%d+%d\n", output_.name.c_str(),
@@ -2612,6 +2615,7 @@ void Host::Impl::switch_gpu(const std::string& gpu_selector)
         }
     } guard{recreating_window_};
     recreating_window_ = true;
+    force_vk_layer_refresh_ = true;
     destroy_graphics_and_windows();
 
     options_.gpu = gpu_selector;
@@ -3379,47 +3383,124 @@ void Host::Impl::render()
     idle_wait_ = false;
 
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan)
+    if (options_.backend == Backend::vulkan && options_.capture.empty())
     {
-        nekomote_vk_target target{};
-        if (!vk_presenter_.begin_frame(width_, height_, options_.capture.empty(), &target))
+        const int async_status = vk_presenter_.poll_async_status();
+        if (async_status < 0)
         {
             if (live_mode)
             {
-                recover_desktop_or_graphics(false);
-                next_frame_ = Clock::now() + std::chrono::milliseconds(100);
-                return;
-            }
-            throw std::runtime_error("cannot begin Vulkan frame");
-        }
-        check(nekomote_wallpaper_set_vk_target(wallpaper_, target), "set Vulkan target");
-    }
-#endif
-
-    check(nekomote_wallpaper_render_frame(wallpaper_), "render wallpaper");
-    check(nekomote_wallpaper_render_ui(wallpaper_, static_cast<float>(dt)), "render controls");
-
-    if (!options_.capture.empty() && rendered_frames_ + 1 == options_.frames)
-        capture();
-
-#if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan)
-    {
-        if (vk_presenter_.present() < 0)
-        {
-            if (live_mode)
-            {
+                force_vk_layer_refresh_ = true;
                 recover_desktop_or_graphics(true);
                 next_frame_ = Clock::now() + std::chrono::milliseconds(200);
                 return;
             }
-            throw std::runtime_error("cannot present Vulkan frame");
+            throw std::runtime_error("cannot present layered Vulkan frame");
+        }
+        if (async_status > 0)
+            force_vk_layer_refresh_ = true;
+
+        nekomote_vk_layer_plan plan{};
+        check(nekomote_wallpaper_prepare_vk_layers(wallpaper_, static_cast<float>(dt),
+                                                   force_vk_layer_refresh_ ? 1 : 0, &plan),
+              "prepare layered Vulkan wallpaper");
+        force_vk_layer_refresh_ = false;
+
+        if (plan.bg_dirty != 0 || plan.char_dirty != 0 || plan.ui_dirty != 0)
+        {
+            nekomote_vk_target target{};
+            if (!vk_presenter_.begin_layered_frame(width_, height_, plan, &target))
+            {
+                force_vk_layer_refresh_ = true;
+                if (live_mode)
+                {
+                    recover_desktop_or_graphics(false);
+                    next_frame_ = Clock::now() + std::chrono::milliseconds(100);
+                    return;
+                }
+                throw std::runtime_error("cannot begin layered Vulkan frame");
+            }
+
+            if (plan.bg_dirty != 0 && plan.bg_transparent_empty == 0)
+            {
+                check(nekomote_wallpaper_record_vk_bg(wallpaper_, target),
+                      "record Vulkan background");
+                vk_presenter_.record_bg_blit();
+            }
+            if (plan.char_dirty != 0 && plan.char_visible != 0)
+            {
+                vk_presenter_.record_clear_rect(plan.char_surface_rect);
+                check(nekomote_wallpaper_record_vk_char(wallpaper_, target),
+                      "record Vulkan character");
+                vk_presenter_.record_char_blit(plan.char_surface_rect);
+            }
+            if (plan.ui_dirty != 0 && plan.ui_visible != 0)
+            {
+                vk_presenter_.record_clear_rect(plan.ui_dirty_rect);
+                check(nekomote_wallpaper_record_vk_ui(wallpaper_, target, plan.ui_dirty_rect),
+                      "record Vulkan UI");
+                vk_presenter_.record_ui_blit(plan.ui_dirty_rect);
+            }
+
+            if (vk_presenter_.present_layered(plan) < 0)
+            {
+                force_vk_layer_refresh_ = true;
+                if (live_mode)
+                {
+                    recover_desktop_or_graphics(true);
+                    next_frame_ = Clock::now() + std::chrono::milliseconds(200);
+                    return;
+                }
+                throw std::runtime_error("cannot submit layered Vulkan frame");
+            }
         }
     }
     else
 #endif
     {
-        (void)::SwapBuffers(dc_);
+#if defined(NEKOMOTE_HAS_VULKAN)
+        if (options_.backend == Backend::vulkan)
+        {
+            nekomote_vk_target target{};
+            if (!vk_presenter_.begin_frame(width_, height_, options_.capture.empty(), &target))
+            {
+                if (live_mode)
+                {
+                    recover_desktop_or_graphics(false);
+                    next_frame_ = Clock::now() + std::chrono::milliseconds(100);
+                    return;
+                }
+                throw std::runtime_error("cannot begin Vulkan frame");
+            }
+            check(nekomote_wallpaper_set_vk_target(wallpaper_, target), "set Vulkan target");
+        }
+#endif
+
+        check(nekomote_wallpaper_render_frame(wallpaper_), "render wallpaper");
+        check(nekomote_wallpaper_render_ui(wallpaper_, static_cast<float>(dt)), "render controls");
+
+        if (!options_.capture.empty() && rendered_frames_ + 1 == options_.frames)
+            capture();
+
+#if defined(NEKOMOTE_HAS_VULKAN)
+        if (options_.backend == Backend::vulkan)
+        {
+            if (vk_presenter_.present() < 0)
+            {
+                if (live_mode)
+                {
+                    recover_desktop_or_graphics(true);
+                    next_frame_ = Clock::now() + std::chrono::milliseconds(200);
+                    return;
+                }
+                throw std::runtime_error("cannot present Vulkan frame");
+            }
+        }
+        else
+#endif
+        {
+            (void)::SwapBuffers(dc_);
+        }
     }
 
     ++rendered_frames_;

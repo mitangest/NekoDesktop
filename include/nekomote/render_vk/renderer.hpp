@@ -62,6 +62,24 @@ struct Capacity
     std::size_t mask_commands{0}, masks{0};
 };
 
+// 屏幕左上角为原点、Y 轴向下的物理像素整数包围盒（半开区间 [left, right) × [top, bottom)）。
+struct ScreenRect
+{
+    int left{0}, top{0}, right{0}, bottom{0};
+    [[nodiscard]] constexpr bool empty() const noexcept
+    {
+        return right <= left || bottom <= top;
+    }
+    [[nodiscard]] constexpr int width() const noexcept
+    {
+        return right > left ? right - left : 0;
+    }
+    [[nodiscard]] constexpr int height() const noexcept
+    {
+        return bottom > top ? bottom - top : 0;
+    }
+};
+
 class Renderer
 {
   public:
@@ -91,6 +109,8 @@ class Renderer
     // as prepare. No per-frame allocation; returns the number released.
     std::size_t release_unused_textures();
     void resize_output(int width, int height);
+    [[nodiscard]] ScreenRect prepared_screen_bounds(int width, int height,
+                                                    const View& view) const noexcept;
     void render(Target target, const View& view, TargetContents contents = TargetContents::Clear);
     std::string diagnostics() const;
 

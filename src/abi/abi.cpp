@@ -1528,6 +1528,97 @@ extern "C"
 #endif
     }
 
+    nekomote_error nekomote_wallpaper_prepare_vk_layers(nekomote_wallpaper* wp, float ui_dt,
+                                                        int force_refresh,
+                                                        nekomote_vk_layer_plan* out_plan)
+    {
+        if (!wp || !wp->instance || !out_plan)
+        {
+            set_error(NEKOMOTE_ERROR_INVALID_INPUT, "null wallpaper or layer plan");
+            return NEKOMOTE_ERROR_INVALID_INPUT;
+        }
+#if defined(NEKOMOTE_HAS_VULKAN)
+        return wallpaper_call([&]
+                              {
+                                  return wp->instance->prepare_vk_layers(ui_dt, force_refresh != 0,
+                                                                         out_plan);
+                              });
+#else
+        (void)ui_dt;
+        (void)force_refresh;
+        set_error(NEKOMOTE_ERROR_UNSUPPORTED, "Vulkan backend not built");
+        return NEKOMOTE_ERROR_UNSUPPORTED;
+#endif
+    }
+
+    nekomote_error nekomote_wallpaper_record_vk_bg(nekomote_wallpaper* wp,
+                                                   nekomote_vk_target target)
+    {
+        if (!wp || !wp->instance)
+        {
+            set_error(NEKOMOTE_ERROR_INVALID_INPUT, "null wallpaper");
+            return NEKOMOTE_ERROR_INVALID_INPUT;
+        }
+#if defined(NEKOMOTE_HAS_VULKAN)
+        nekomote::render_vk::Target vk_target{};
+        vk_target.commands = static_cast<VkCommandBuffer>(target.commands);
+        vk_target.image_view = static_cast<VkImageView>(target.image_view);
+        vk_target.width = target.width;
+        vk_target.height = target.height;
+        return wallpaper_call([&] { return wp->instance->record_vk_bg(vk_target); });
+#else
+        (void)target;
+        set_error(NEKOMOTE_ERROR_UNSUPPORTED, "Vulkan backend not built");
+        return NEKOMOTE_ERROR_UNSUPPORTED;
+#endif
+    }
+
+    nekomote_error nekomote_wallpaper_record_vk_char(nekomote_wallpaper* wp,
+                                                     nekomote_vk_target target)
+    {
+        if (!wp || !wp->instance)
+        {
+            set_error(NEKOMOTE_ERROR_INVALID_INPUT, "null wallpaper");
+            return NEKOMOTE_ERROR_INVALID_INPUT;
+        }
+#if defined(NEKOMOTE_HAS_VULKAN)
+        nekomote::render_vk::Target vk_target{};
+        vk_target.commands = static_cast<VkCommandBuffer>(target.commands);
+        vk_target.image_view = static_cast<VkImageView>(target.image_view);
+        vk_target.width = target.width;
+        vk_target.height = target.height;
+        return wallpaper_call([&] { return wp->instance->record_vk_char(vk_target); });
+#else
+        (void)target;
+        set_error(NEKOMOTE_ERROR_UNSUPPORTED, "Vulkan backend not built");
+        return NEKOMOTE_ERROR_UNSUPPORTED;
+#endif
+    }
+
+    nekomote_error nekomote_wallpaper_record_vk_ui(nekomote_wallpaper* wp,
+                                                   nekomote_vk_target target,
+                                                   nekomote_vk_rect dirty_rect)
+    {
+        if (!wp || !wp->instance)
+        {
+            set_error(NEKOMOTE_ERROR_INVALID_INPUT, "null wallpaper");
+            return NEKOMOTE_ERROR_INVALID_INPUT;
+        }
+#if defined(NEKOMOTE_HAS_VULKAN)
+        nekomote::render_vk::Target vk_target{};
+        vk_target.commands = static_cast<VkCommandBuffer>(target.commands);
+        vk_target.image_view = static_cast<VkImageView>(target.image_view);
+        vk_target.width = target.width;
+        vk_target.height = target.height;
+        return wallpaper_call([&] { return wp->instance->record_vk_ui(vk_target, dirty_rect); });
+#else
+        (void)target;
+        (void)dirty_rect;
+        set_error(NEKOMOTE_ERROR_UNSUPPORTED, "Vulkan backend not built");
+        return NEKOMOTE_ERROR_UNSUPPORTED;
+#endif
+    }
+
     nekomote_error nekomote_wallpaper_set_config_path(nekomote_wallpaper* wp, const char* path)
     {
         if (!wp || !wp->instance || !path || !*path)

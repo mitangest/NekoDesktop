@@ -104,7 +104,10 @@ sequenceDiagram
 - **包围盒精确裁剪**：在 CPU 准备阶段通过连续顶点区间（`VertexSpan`）快速计算角色与 UI 脏区域包围盒，缩小 `renderArea` 与 `scissor`，大幅降低 2K/4K 高分屏下的透明像素填充带宽。
 
 ### 4.2 Vulkan 1.4 -> DirectComposition 零重定向跨卡呈现、全屏遮挡暂停与实时音频保护
-- **DirectComposition 异步 `FLIP_DISCARD` 硬件跨卡呈现（`DCompVkPresenter`）**：在混合显卡笔记本（如 NVIDIA Optimus 独显渲染、AMD 核显驱动高刷主屏 DWM）场景下，摒弃传统 `VK_KHR_win32_surface` 与 `WS_EX_LAYERED`（`SetLayeredWindowAttributes` GDI 重定向表面），改由 `VK_KHR_external_memory_win32`（4 组共享 NT 纹理槽位）+ `VK_KHR_external_semaphore_win32`（一对单向共享 D3D11 硬件时间轴围栏 `vk_to_d3d` / `d3d_to_vk`）将 Vulkan 1.4 渲染画面无锁投递给独立 `PresentWorker` 呈现线程，在后台异步执行 `d3d_ctx4->Wait`、`CopyResource` 与 D3D11.4 `CreateSwapChainForComposition`（`DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DXGI_ALPHA_MODE_PREMULTIPLIED`，4 缓冲，`MaximumFrameLatency = 3`）提交，使跨适配器共享合成永久锁定于零拷贝 `Composed: Flip` 快速通道，彻底消除桌面光标形状切换、桌面图标悬停及进出角色判定区时触发的 DWM 多平面叠加（MPO `Independent Flip`）升降级卡顿与 `Present` 同步阻塞。
+- **三层 DirectComposition 异步增量跨卡呈现（`DCompVkPresenter`）**：在混合显卡笔记本（如 NVIDIA Optimus 独显渲染、AMD 核显驱动高刷主屏 DWM）场景下，摒弃传统 `VK_KHR_win32_surface` 与 `WS_EX_LAYERED` 重定向表面，通过 `VK_KHR_external_memory_win32` + 双单向硬件时间轴围栏（`vk_to_d3d` / `d3d_to_vk`）与独立 `PresentWorker` 线程驱动三层 DirectComposition 视觉树：
+  1. `bg_visual`（`IDCompositionSurface`）：静态壁纸背景仅在首次加载或切换渐变时上传，稳态 **`0 FPS`** 驻留，零 Vulkan 重采样与零 PCIe 传输；
+  2. `char_visual`（紧凑角色交换链，`DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` + `DXGI_ALPHA_MODE_PREMULTIPLIED`）：按角色包围盒紧凑分配（4 缓冲共享槽），逐帧比对网格顶点位移计算精确运动脏区并通过 `IDXGISwapChain1::Present1(pDirtyRects)` 局部提交（亚像素静止帧自动跳过），既避免全屏 MPO 升降级掉帧，又将高刷（`120Hz / 180Hz`）下的 `dwm.exe` 核显合成负载与独显带宽开销压降至最低；
+  3. `ui_visual`（`IDCompositionVirtualSurface` + `Trim`）：侧边栏收起时仅保留浮动按钮与 FPS 读数所在稀疏瓦片，仅在控件交互或 `4 Hz` FPS 数值变化时增量重绘局部脏矩形。
 - **智能遮挡暂停**：结合低频系统级 `SetWinEventHook`（仅监听焦点切换、拖拽结束与最小化起止 `EVENT_SYSTEM_MINIMIZESTART`）+ `300 ms` 轻量轮询、`DWMWA_CLOAKED`（排除虚拟桌面或后台 UWP 挂起窗口）与 `SHQueryUserNotificationState`（识别独占全屏 D3D/Vulkan 游戏），并白名单排除任务栏托盘菜单与系统飞出层。一旦目标屏幕被完全遮挡：
   1. 立即暂停动画推进、GPU 渲染与 `WASAPI` 音频流（CPU / GPU 占用归零）；
   2. 开启主线程 Windows 11 `EcoQoS`（`ThreadPowerThrottling`）能效模式；当遮挡窗口最小化或切回桌面瞬间零防抖立即恢复。

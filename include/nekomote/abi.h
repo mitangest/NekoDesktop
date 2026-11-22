@@ -494,6 +494,43 @@ extern "C"
     nekomote_error nekomote_wallpaper_set_vk_target(nekomote_wallpaper* wp,
                                                     nekomote_vk_target target);
 
+    /* 分层 DirectComposition 增量合成协议：将静态背景层、紧凑角色层与按需 UI 层解耦，
+     * 大幅降低高刷新率（120Hz / 180Hz）混合显卡跨卡呈现时的 Vulkan 与 DWM GPU 占用。 */
+    typedef struct nekomote_vk_rect
+    {
+        int32_t left;
+        int32_t top;
+        int32_t right;
+        int32_t bottom;
+    } nekomote_vk_rect;
+
+    typedef struct nekomote_vk_layer_plan
+    {
+        int32_t bg_dirty;
+        int32_t bg_transparent_empty;
+
+        int32_t char_dirty;
+        int32_t char_visible;
+        nekomote_vk_rect char_surface_rect;
+        nekomote_vk_rect char_dirty_rect;
+
+        int32_t ui_dirty;
+        int32_t ui_visible;
+        nekomote_vk_rect ui_dirty_rect;
+        nekomote_vk_rect ui_live_bounds;
+    } nekomote_vk_layer_plan;
+
+    nekomote_error nekomote_wallpaper_prepare_vk_layers(nekomote_wallpaper* wp, float ui_dt,
+                                                        int force_refresh,
+                                                        nekomote_vk_layer_plan* out_plan);
+    nekomote_error nekomote_wallpaper_record_vk_bg(nekomote_wallpaper* wp,
+                                                   nekomote_vk_target target);
+    nekomote_error nekomote_wallpaper_record_vk_char(nekomote_wallpaper* wp,
+                                                     nekomote_vk_target target);
+    nekomote_error nekomote_wallpaper_record_vk_ui(nekomote_wallpaper* wp,
+                                                   nekomote_vk_target target,
+                                                   nekomote_vk_rect dirty_rect);
+
     /* Setup */
     /* Optional per-instance panel configuration file. Copies an explicit path
      * resolved against cwd. No I/O until asset setup, which only reads; absent

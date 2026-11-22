@@ -933,6 +933,21 @@ void Renderer::resize_output(int width, int height)
     p.output_height = height;
 }
 
+ScreenRect Renderer::prepared_screen_bounds(int width, int height, const View& view) const noexcept
+{
+    if (width <= 0 || height <= 0 || !impl_ || !impl_->has_prepared_frame)
+        return {};
+    const Clip full{0, 0, width, height};
+    const Target dummy_target{VK_NULL_HANDLE, VK_NULL_HANDLE, width, height};
+    const Clip gl_rect =
+        expand_clip(intersect(clip(impl_->frame_bounds, dummy_target, view), full), 2, full);
+    if (gl_rect.width <= 0 || gl_rect.height <= 0)
+        return {};
+    const int top = height - (gl_rect.y + gl_rect.height);
+    const int bottom = height - gl_rect.y;
+    return {gl_rect.x, top, gl_rect.x + gl_rect.width, bottom};
+}
+
 void Renderer::render(Target target, const View& view, TargetContents contents)
 {
     if (contents != TargetContents::Clear && contents != TargetContents::Preserve)

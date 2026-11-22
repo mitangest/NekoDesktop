@@ -54,6 +54,11 @@ class WallpaperInstance
 #if defined(NEKOMOTE_HAS_VULKAN)
     explicit WallpaperInstance(const render_vk::DeviceContext& ctx);
     nekomote_error set_vk_target(render_vk::Target target);
+    nekomote_error prepare_vk_layers(float ui_dt, bool force_refresh,
+                                     nekomote_vk_layer_plan* out_plan);
+    nekomote_error record_vk_bg(render_vk::Target target);
+    nekomote_error record_vk_char(render_vk::Target target);
+    nekomote_error record_vk_ui(render_vk::Target target, nekomote_vk_rect dirty_rect);
 #endif
     ~WallpaperInstance();
     WallpaperInstance(const WallpaperInstance&) = delete;
@@ -236,6 +241,73 @@ class WallpaperInstance
     } subtick_;
     bool deferred_config_save_{false};
     std::chrono::steady_clock::time_point deferred_save_deadline_{};
+#if defined(NEKOMOTE_HAS_VULKAN)
+    struct LayeredVkState
+    {
+        bool bg_valid{false};
+        const render_vk::Renderer* last_bg_renderer{nullptr};
+        std::uint32_t last_bg_single_tex{0};
+        const FrameProducer* last_bg_producer{nullptr};
+        std::uint64_t last_bg_revision{0};
+        bool last_has_bg{false};
+        bool last_bg_fading{false};
+        bool last_transparent_bg{false};
+        int last_w{0}, last_h{0};
+        bool prepared_has_bg_cmds{false};
+        bool prepared_in_crossfade{false};
+        float prepared_fade_alpha{1.0f};
+        bool prepared_ui_commit_pending{false};
+        std::span<const RenderVertex> prepared_char_verts{};
+
+        render_vk::ScreenRect char_surf{};
+        render_vk::ScreenRect prev_local_char_bounds{};
+        int shrink_hold_frames{0};
+        bool last_char_visible{false};
+        bool last_char_valid{false};
+        bool last_in_crossfade{false};
+        bool last_mirror{false};
+        float last_char_alpha{1.0f};
+        const render_vk::Renderer* last_char_renderer{nullptr};
+        std::uint64_t last_index_revision{0};
+        std::size_t last_indices_count{0};
+        std::vector<DrawCommand> last_commands;
+        std::vector<DrawCommand> last_mask_commands;
+        std::vector<RenderVertex> last_presented_vertices;
+        std::vector<std::uint8_t> moved_flags_scratch;
+
+        void reset() noexcept
+        {
+            bg_valid = false;
+            last_bg_renderer = nullptr;
+            last_bg_single_tex = 0;
+            last_bg_producer = nullptr;
+            last_bg_revision = 0;
+            last_has_bg = false;
+            last_bg_fading = false;
+            last_transparent_bg = false;
+            last_w = last_h = 0;
+            prepared_has_bg_cmds = false;
+            prepared_in_crossfade = false;
+            prepared_fade_alpha = 1.0f;
+            prepared_ui_commit_pending = false;
+            prepared_char_verts = {};
+            char_surf = {};
+            prev_local_char_bounds = {};
+            shrink_hold_frames = 0;
+            last_char_visible = false;
+            last_char_valid = false;
+            last_in_crossfade = false;
+            last_mirror = false;
+            last_char_alpha = 1.0f;
+            last_char_renderer = nullptr;
+            last_index_revision = 0;
+            last_indices_count = 0;
+            last_commands.clear();
+            last_mask_commands.clear();
+            last_presented_vertices.clear();
+        }
+    } layered_vk_;
+#endif
     std::string error_string_;
 };
 

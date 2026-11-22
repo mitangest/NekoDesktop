@@ -330,6 +330,7 @@ void WallpaperInstance::reset_gpu_resources()
         vk_background_renderer_.reset();
         vk_ui_renderer_.destroy_icon(panel_.icon_texture);
         vk_ui_renderer_.reset();
+        layered_vk_.reset();
     }
 #endif
     panel_.ui_ready = false;
@@ -1181,6 +1182,712 @@ nekomote_error WallpaperInstance::render_ui(float dt)
                           controller_.current_instance()->frame().revision != revision;
     return NEKOMOTE_OK;
 }
+
+#if defined(NEKOMOTE_HAS_VULKAN)
+namespace
+{
+render_vk::ScreenRect union_screen_rect(render_vk::ScreenRect a, render_vk::ScreenRect b) noexcept
+{
+    if (a.empty())
+        return b;
+    if (b.empty())
+        return a;
+    return {std::min(a.left, b.left), std::min(a.top, b.top), std::max(a.right, b.right),
+            std::max(a.bottom, b.bottom)};
+}
+
+nekomote_vk_rect to_abi_rect(render_vk::ScreenRect r) noexcept
+{
+    return {r.left, r.top, r.right, r.bottom};
+}
+
+render_vk::ScreenRect compute_visible_char_bounds(const RenderFrame& frame, int w, int h, float cx,
+                                                  float cy, float char_alpha, bool mirror) noexcept
+{
+    if (w <= 0 || h <= 0 || char_alpha <= 1e-4f || frame.vertices.empty() || frame.indices.empty())
+        return {};
+    const auto* verts = frame.vertices.data();
+    const std::size_t nv = frame.vertices.size();
+    const auto* idx = frame.indices.data();
+    const std::size_t ni = frame.indices.size();
+    float min_x = static_cast<float>(w);
+    float min_y = static_cast<float>(h);
+    float max_x = 0.0f;
+    float max_y = 0.0f;
+    bool any = false;
+    const auto inc = [&](const RenderVertex& v) noexcept
+    {
+        const float sx = mirror ? (cx - v.x) : (cx + v.x);
+        const float sy = cy + v.y;
+        min_x = std::min(min_x, sx);
+        max_x = std::max(max_x, sx);
+        min_y = std::min(min_y, sy);
+        max_y = std::max(max_y, sy);
+    };
+    for (const auto& cmd : frame.commands)
+    {
+        const std::size_t end = static_cast<std::size_t>(cmd.first_index) + cmd.index_count;
+        if (end > ni)
+            continue;
+        for (std::size_t i = cmd.first_index; i + 2 < end; i += 3)
+        {
+            const std::uint32_t i0 = idx[i];
+            const std::uint32_t i1 = idx[i + 1];
+            const std::uint32_t i2 = idx[i + 2];
+            if (i0 >= nv || i1 >= nv || i2 >= nv)
+                continue;
+            const auto& v0 = verts[i0];
+            const auto& v1 = verts[i1];
+            const auto& v2 = verts[i2];
+            if (v0.color[3] <= 1e-5f && v1.color[3] <= 1e-5f && v2.color[3] <= 1e-5f)
+                continue;
+            any = true;
+            inc(v0);
+            inc(v1);
+            inc(v2);
+        }
+    }
+    if (!any)
+        return {};
+    const int l = std::clamp(static_cast<int>(std::floor(min_x)) - 4, 0, w);
+    const int t = std::clamp(static_cast<int>(std::floor(min_y)) - 4, 0, h);
+    const int r = std::clamp(static_cast<int>(std::ceil(max_x)) + 4, 0, w);
+    const int b = std::clamp(static_cast<int>(std::ceil(max_y)) + 4, 0, h);
+    if (r <= l || b <= t)
+        return {};
+    return {l, t, r, b};
+}
+
+bool same_draw_commands(std::span<const DrawCommand> a, const std::vector<DrawCommand>& b) noexcept
+{
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+    {
+        if (a[i].texture != b[i].texture || a[i].first_index != b[i].first_index ||
+            a[i].index_count != b[i].index_count || a[i].blend != b[i].blend ||
+            a[i].protection != b[i].protection || a[i].mask != b[i].mask)
+            return false;
+    }
+    return true;
+}
+} // namespace
+
+nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refresh,
+                                                    nekomote_vk_layer_plan* out_plan)
+{
+    if (!out_plan || !std::isfinite(ui_dt) || ui_dt < 0.0f)
+    {
+        set_error(NEKOMOTE_ERROR_INVALID_INPUT, "invalid layered Vulkan prepare parameters");
+        return NEKOMOTE_ERROR_INVALID_INPUT;
+    }
+    *out_plan = {};
+    if (backend_ != WallpaperBackend::Vulkan)
+    {
+        set_error(NEKOMOTE_ERROR_UNSUPPORTED, "layered Vulkan composition requires Vulkan backend");
+        return NEKOMOTE_ERROR_UNSUPPORTED;
+    }
+    if (!initialized_ || output_width_ <= 0 || output_height_ <= 0 || minimized_)
+        return NEKOMOTE_OK;
+    if (!vk_renderer_)
+    {
+        set_error(NEKOMOTE_ERROR_RENDERER, "Vulkan model GPU resources unavailable");
+        return NEKOMOTE_ERROR_RENDERER;
+    }
+
+    controller_.prepare_frame();
+    const auto status = controller_.last_error();
+    if (!status)
+    {
+        error_string_ = "prepare_frame failed";
+        return ok_or_set(status);
+    }
+
+    const int w = output_width_;
+    const int h = output_height_;
+    const bool in_crossfade = controller_.switch_state() == application::SwitchState::CrossFade &&
+                              controller_.previous_instance() && vk_previous_renderer_;
+
+    if (w != last_render_width_ || h != last_render_height_)
+    {
+        vk_renderer_->resize_output(w, h);
+        if (in_crossfade && vk_previous_renderer_)
+            vk_previous_renderer_->resize_output(w, h);
+        if (vk_background_renderer_)
+            vk_background_renderer_->resize_output(w, h);
+        last_render_width_ = w;
+        last_render_height_ = h;
+    }
+    else if (in_crossfade && vk_previous_renderer_)
+    {
+        vk_previous_renderer_->resize_output(w, h);
+    }
+
+    // 1. 评估静态/渐变背景层脏状态（稳态下 0 FPS，彻底消除每帧全屏 4K 壁纸重采样与跨卡拷贝）。
+    RenderFrame bg_frame{};
+    if (controller_.has_background())
+        bg_frame = controller_.current_instance()->background_frame();
+    const bool has_bg_cmds = !bg_frame.commands.empty() && vk_background_renderer_ != nullptr;
+    if (has_bg_cmds)
+    {
+        vk_background_renderer_->prepare(bg_frame);
+        vk_background_renderer_->release_unused_textures();
+    }
+    const bool bg_transparent_empty = !has_bg_cmds && transparent_background_;
+    const bool bg_fading = bg_frame.commands.size() > 1U;
+    const std::uint32_t single_tex =
+        (!bg_fading && has_bg_cmds) ? bg_frame.commands[0].texture.value : 0U;
+
+    bool bg_dirty = true;
+    if (!force_refresh && layered_vk_.bg_valid && layered_vk_.last_w == w &&
+        layered_vk_.last_h == h && layered_vk_.last_has_bg == has_bg_cmds &&
+        layered_vk_.last_transparent_bg == transparent_background_)
+    {
+        if (!has_bg_cmds)
+        {
+            bg_dirty = false;
+        }
+        else if (!bg_fading && !layered_vk_.last_bg_fading &&
+                 layered_vk_.last_bg_renderer == vk_background_renderer_.get() &&
+                 layered_vk_.last_bg_single_tex == single_tex)
+        {
+            bg_dirty = false;
+        }
+        else if (layered_vk_.last_bg_renderer == vk_background_renderer_.get() &&
+                 bg_frame.producer.get() == layered_vk_.last_bg_producer &&
+                 bg_frame.revision != 0 && bg_frame.revision == layered_vk_.last_bg_revision)
+        {
+            bg_dirty = false;
+        }
+    }
+    layered_vk_.prepared_has_bg_cmds = has_bg_cmds;
+    out_plan->bg_dirty = bg_dirty ? 1 : 0;
+    out_plan->bg_transparent_empty = bg_transparent_empty ? 1 : 0;
+    if (bg_dirty && bg_transparent_empty)
+    {
+        layered_vk_.bg_valid = true;
+        layered_vk_.last_bg_renderer = vk_background_renderer_.get();
+        layered_vk_.last_bg_single_tex = 0U;
+        layered_vk_.last_bg_producer = nullptr;
+        layered_vk_.last_bg_revision = 0U;
+        layered_vk_.last_has_bg = false;
+        layered_vk_.last_bg_fading = false;
+        layered_vk_.last_transparent_bg = transparent_background_;
+        layered_vk_.last_w = w;
+        layered_vk_.last_h = h;
+    }
+
+    // 2. 评估角色紧凑表面与逐三角形亚像素运动脏区，仅向 DWM 提交实际位移包围盒。
+    const RenderFrame current_frame =
+        in_crossfade ? controller_.current_instance()->frame()
+                     : interpolate_character_frame(controller_.current_instance(),
+                                                   controller_.current_instance()->frame());
+    layered_vk_.prepared_char_verts = current_frame.vertices;
+    vk_renderer_->prepare(current_frame);
+    if (in_crossfade)
+    {
+        controller_.previous_instance()->prepare_frame();
+        vk_previous_renderer_->prepare(controller_.previous_instance()->frame());
+    }
+
+    const float fade_alpha = controller_.fade_alpha();
+    const float char_alpha =
+        in_crossfade ? fade_alpha
+                     : (controller_.switch_state() == application::SwitchState::Idle ? 1.0f
+                                                                                     : fade_alpha);
+    const bool mirror = controller_.mirror();
+    const float cx = static_cast<float>(w) * 0.5f;
+    const float cy = static_cast<float>(h) * 0.5f;
+    layered_vk_.prepared_in_crossfade = in_crossfade;
+    layered_vk_.prepared_fade_alpha = fade_alpha;
+
+    render_vk::ScreenRect char_bounds =
+        compute_visible_char_bounds(current_frame, w, h, cx, cy, char_alpha, mirror);
+    if (in_crossfade)
+    {
+        const auto prev_bounds = compute_visible_char_bounds(
+            controller_.previous_instance()->frame(), w, h, cx, cy, 1.0f - fade_alpha,
+            controller_.previous_program()->mirror());
+        char_bounds = union_screen_rect(char_bounds, prev_bounds);
+    }
+
+    if (char_bounds.empty())
+    {
+        out_plan->char_visible = 0;
+        out_plan->char_dirty = (force_refresh || layered_vk_.last_char_visible) ? 1 : 0;
+        layered_vk_.last_char_visible = false;
+        layered_vk_.last_char_valid = false;
+        layered_vk_.prev_local_char_bounds = {};
+    }
+    else
+    {
+        out_plan->char_visible = 1;
+        constexpr int kSurfPad = 48;
+        constexpr int kBucket = 256;
+        const int raw_w = char_bounds.width() + kSurfPad * 2;
+        const int raw_h = char_bounds.height() + kSurfPad * 2;
+        const int bucket_w =
+            std::min(w, std::max(kBucket, ((raw_w + kBucket - 1) / kBucket) * kBucket));
+        const int bucket_h =
+            std::min(h, std::max(kBucket, ((raw_h + kBucket - 1) / kBucket) * kBucket));
+
+        const int cur_w = layered_vk_.char_surf.width();
+        const int cur_h = layered_vk_.char_surf.height();
+        bool need_resize = force_refresh || cur_w <= 0 || cur_h <= 0 ||
+                           layered_vk_.char_surf.left < 0 || layered_vk_.char_surf.top < 0 ||
+                           layered_vk_.char_surf.right > w || layered_vk_.char_surf.bottom > h ||
+                           char_bounds.width() + 16 > cur_w || char_bounds.height() + 16 > cur_h;
+        if (!need_resize)
+        {
+            if (bucket_w <= cur_w - kBucket || bucket_h <= cur_h - kBucket)
+            {
+                if (++layered_vk_.shrink_hold_frames >= 90)
+                    need_resize = true;
+            }
+            else
+            {
+                layered_vk_.shrink_hold_frames = 0;
+            }
+        }
+
+        int target_w = need_resize ? bucket_w : cur_w;
+        int target_h = need_resize ? bucket_h : cur_h;
+        bool need_recenter = need_resize;
+        if (!need_recenter)
+        {
+            const bool inside_deadzone =
+                (layered_vk_.char_surf.left == 0 ||
+                 char_bounds.left >= layered_vk_.char_surf.left + 2) &&
+                (layered_vk_.char_surf.right == w ||
+                 char_bounds.right <= layered_vk_.char_surf.right - 2) &&
+                (layered_vk_.char_surf.top == 0 ||
+                 char_bounds.top >= layered_vk_.char_surf.top + 2) &&
+                (layered_vk_.char_surf.bottom == h ||
+                 char_bounds.bottom <= layered_vk_.char_surf.bottom - 2);
+            if (!inside_deadzone)
+                need_recenter = true;
+        }
+        bool surf_changed = false;
+        if (need_recenter)
+        {
+            layered_vk_.shrink_hold_frames = 0;
+            const int new_left =
+                std::clamp((char_bounds.left + char_bounds.right - target_w) / 2, 0,
+                           std::max(0, w - target_w));
+            const int new_top =
+                std::clamp((char_bounds.top + char_bounds.bottom - target_h) / 2, 0,
+                           std::max(0, h - target_h));
+            const render_vk::ScreenRect next_surf{new_left, new_top, new_left + target_w,
+                                                  new_top + target_h};
+            surf_changed =
+                (next_surf.left != layered_vk_.char_surf.left ||
+                 next_surf.top != layered_vk_.char_surf.top ||
+                 next_surf.right != layered_vk_.char_surf.right ||
+                 next_surf.bottom != layered_vk_.char_surf.bottom);
+            layered_vk_.char_surf = next_surf;
+        }
+
+        const render_vk::ScreenRect surf = layered_vk_.char_surf;
+        out_plan->char_surface_rect = to_abi_rect(surf);
+
+        const render_vk::ScreenRect local_full{
+            std::clamp(char_bounds.left - surf.left, 0, target_w),
+            std::clamp(char_bounds.top - surf.top, 0, target_h),
+            std::clamp(char_bounds.right - surf.left, 0, target_w),
+            std::clamp(char_bounds.bottom - surf.top, 0, target_h)};
+
+        const bool can_diff_triangles =
+            !force_refresh && !surf_changed && !in_crossfade && layered_vk_.last_char_valid &&
+            layered_vk_.last_char_visible && !layered_vk_.last_in_crossfade &&
+            layered_vk_.last_mirror == mirror &&
+            std::abs(layered_vk_.last_char_alpha - char_alpha) <= 0.001f &&
+            layered_vk_.last_char_renderer == vk_renderer_.get() &&
+            current_frame.index_revision != 0 &&
+            current_frame.index_revision == layered_vk_.last_index_revision &&
+            current_frame.indices.size() == layered_vk_.last_indices_count &&
+            current_frame.vertices.size() == layered_vk_.last_presented_vertices.size() &&
+            same_draw_commands(current_frame.commands, layered_vk_.last_commands) &&
+            same_draw_commands(current_frame.mask_commands, layered_vk_.last_mask_commands);
+
+        if (can_diff_triangles)
+        {
+            const std::size_t nv = current_frame.vertices.size();
+            layered_vk_.moved_flags_scratch.assign(nv, 0U);
+            bool any_vert_moved = false;
+            const auto* cv = current_frame.vertices.data();
+            const auto* pv = layered_vk_.last_presented_vertices.data();
+            for (std::size_t i = 0; i < nv; ++i)
+            {
+                if (std::abs(cv[i].x - pv[i].x) > 0.04f || std::abs(cv[i].y - pv[i].y) > 0.04f ||
+                    std::abs(cv[i].u - pv[i].u) > 1e-5f || std::abs(cv[i].v - pv[i].v) > 1e-5f ||
+                    std::abs(cv[i].color[0] - pv[i].color[0]) > 0.002f ||
+                    std::abs(cv[i].color[1] - pv[i].color[1]) > 0.002f ||
+                    std::abs(cv[i].color[2] - pv[i].color[2]) > 0.002f ||
+                    std::abs(cv[i].color[3] - pv[i].color[3]) > 0.002f)
+                {
+                    layered_vk_.moved_flags_scratch[i] = 1U;
+                    any_vert_moved = true;
+                }
+            }
+
+            if (!any_vert_moved)
+            {
+                out_plan->char_dirty = 0;
+            }
+            else
+            {
+                const auto* idx = current_frame.indices.data();
+                const std::size_t n_idx = current_frame.indices.size();
+                bool any_mask_moved = false;
+                for (const auto& mcmd : current_frame.mask_commands)
+                {
+                    const std::size_t end =
+                        static_cast<std::size_t>(mcmd.first_index) + mcmd.index_count;
+                    if (end > n_idx)
+                        continue;
+                    for (std::size_t i = mcmd.first_index; i < end; ++i)
+                    {
+                        const std::uint32_t vi = idx[i];
+                        if (vi < nv && layered_vk_.moved_flags_scratch[vi] != 0U)
+                        {
+                            any_mask_moved = true;
+                            break;
+                        }
+                    }
+                    if (any_mask_moved)
+                        break;
+                }
+
+                float min_sx = static_cast<float>(w);
+                float min_sy = static_cast<float>(h);
+                float max_sx = 0.0f;
+                float max_sy = 0.0f;
+                bool has_tri = false;
+                const auto include_vert = [&](const RenderVertex& v) noexcept
+                {
+                    const float sx = mirror ? (cx - v.x) : (cx + v.x);
+                    const float sy = cy + v.y;
+                    min_sx = std::min(min_sx, sx);
+                    max_sx = std::max(max_sx, sx);
+                    min_sy = std::min(min_sy, sy);
+                    max_sy = std::max(max_sy, sy);
+                };
+
+                for (const auto& cmd : current_frame.commands)
+                {
+                    const std::size_t end =
+                        static_cast<std::size_t>(cmd.first_index) + cmd.index_count;
+                    if (end > n_idx)
+                        continue;
+                    const bool force_cmd = any_mask_moved && cmd.mask.valid();
+                    for (std::size_t i = cmd.first_index; i + 2 < end; i += 3)
+                    {
+                        const std::uint32_t i0 = idx[i];
+                        const std::uint32_t i1 = idx[i + 1];
+                        const std::uint32_t i2 = idx[i + 2];
+                        if (i0 >= nv || i1 >= nv || i2 >= nv)
+                            continue;
+                        if (pv[i0].color[3] <= 1e-5f && pv[i1].color[3] <= 1e-5f &&
+                            pv[i2].color[3] <= 1e-5f && cv[i0].color[3] <= 1e-5f &&
+                            cv[i1].color[3] <= 1e-5f && cv[i2].color[3] <= 1e-5f)
+                            continue;
+                        if (!force_cmd && layered_vk_.moved_flags_scratch[i0] == 0U &&
+                            layered_vk_.moved_flags_scratch[i1] == 0U &&
+                            layered_vk_.moved_flags_scratch[i2] == 0U)
+                            continue;
+                        has_tri = true;
+                        include_vert(pv[i0]);
+                        include_vert(pv[i1]);
+                        include_vert(pv[i2]);
+                        include_vert(cv[i0]);
+                        include_vert(cv[i1]);
+                        include_vert(cv[i2]);
+                    }
+                }
+
+                if (!has_tri)
+                {
+                    out_plan->char_dirty = 0;
+                }
+                else
+                {
+                    const int dl = std::clamp(static_cast<int>(std::floor(min_sx)) - 4 - surf.left,
+                                              0, target_w);
+                    const int dt_y = std::clamp(
+                        static_cast<int>(std::floor(min_sy)) - 4 - surf.top, 0, target_h);
+                    const int dr = std::clamp(static_cast<int>(std::ceil(max_sx)) + 4 - surf.left,
+                                              0, target_w);
+                    const int db = std::clamp(static_cast<int>(std::ceil(max_sy)) + 4 - surf.top, 0,
+                                              target_h);
+                    if (dr <= dl || db <= dt_y)
+                    {
+                        out_plan->char_dirty = 0;
+                    }
+                    else
+                    {
+                        out_plan->char_dirty = 1;
+                        out_plan->char_dirty_rect = {dl, dt_y, dr, db};
+                    }
+                }
+            }
+        }
+        else
+        {
+            out_plan->char_dirty = 1;
+            const render_vk::ScreenRect full_surf_local{0, 0, target_w, target_h};
+            const render_vk::ScreenRect combined =
+                surf_changed ? full_surf_local
+                             : union_screen_rect(layered_vk_.prev_local_char_bounds, local_full);
+            out_plan->char_dirty_rect =
+                to_abi_rect(combined.empty() ? full_surf_local : combined);
+        }
+    }
+
+    presentation_dirty_ = false;
+
+    // 3. 评估 UI 控件与 FPS 浮层增量脏区（未交互且 FPS 数值未跳变时 0 GPU 开销）。
+    layered_vk_.prepared_ui_commit_pending = false;
+    if (assets_scanned_)
+    {
+        if (!panel_.ui_ready)
+        {
+            panel_.text_ready = false;
+            const auto icon_path = assets_dir_ / "icons" / "toggle.png";
+            auto icon_image = std::filesystem::exists(icon_path) ? asset_io::load_png(icon_path)
+                                                                 : asset_io::ImageResult{};
+            vk_ui_renderer_.reset();
+            if (!vk_ui_renderer_.init(vk_ctx_, w, h))
+            {
+                vk_ui_renderer_.reset();
+                set_error(NEKOMOTE_ERROR_RENDERER, "wallpaper UI renderer initialization failed");
+                return NEKOMOTE_ERROR_RENDERER;
+            }
+            if (!vk_ui_renderer_.init_font("", 36))
+            {
+                auto detail = vk_ui_renderer_.font()->last_error();
+                if (detail.empty())
+                    detail = "GPU font atlas creation failed";
+                vk_ui_renderer_.reset();
+                set_error(NEKOMOTE_ERROR_RENDERER,
+                          ("wallpaper UI font/atlas initialization failed: " + detail).c_str());
+                return NEKOMOTE_ERROR_RENDERER;
+            }
+            ui_context_.init(&vk_ui_renderer_);
+            if (icon_image.ok)
+            {
+                panel_.icon_texture = vk_ui_renderer_.upload_icon(icon_image.image);
+                if (!panel_.icon_texture)
+                {
+                    set_error(NEKOMOTE_ERROR_RENDERER, "wallpaper UI icon upload failed");
+                    return NEKOMOTE_ERROR_RENDERER;
+                }
+            }
+            if (!icon_image.ok && std::filesystem::exists(icon_path))
+            {
+                set_error(NEKOMOTE_ERROR_RENDERER, icon_image.error.c_str());
+                return NEKOMOTE_ERROR_RENDERER;
+            }
+            panel_.ui_ready = true;
+        }
+
+        vk_ui_renderer_.resize(w, h);
+        if (!panel_.text_ready)
+        {
+            auto* font = vk_ui_renderer_.font();
+            if (!ui::prepare_menu_text(*font, controller_.catalog(), host_outputs_, host_gpus_))
+            {
+                set_error(NEKOMOTE_ERROR_RENDERER,
+                          ("wallpaper UI text preparation failed: " + font->last_error()).c_str());
+                return NEKOMOTE_ERROR_RENDERER;
+            }
+            panel_.text_ready = true;
+        }
+
+        const auto revision = controller_.current_instance()->frame().revision;
+        vk_ui_renderer_.set_defer_recording(true);
+        try
+        {
+            draw_ui(std::min(ui_dt, 0.25f));
+        }
+        catch (...)
+        {
+            vk_ui_renderer_.set_defer_recording(false);
+            throw;
+        }
+        vk_ui_renderer_.set_defer_recording(false);
+
+        presentation_dirty_ = presentation_dirty_ ||
+                              ui::has_pending_animation(panel_.icon, panel_.sidebar) ||
+                              controller_.current_instance()->frame().revision != revision;
+
+        render_vk::ScreenRect ui_dirty{};
+        render_vk::ScreenRect ui_live{};
+        bool ui_vis = false;
+        const bool is_ui_dirty =
+            vk_ui_renderer_.check_layered_dirty(force_refresh, ui_dirty, ui_live, ui_vis);
+        out_plan->ui_dirty = is_ui_dirty ? 1 : 0;
+        out_plan->ui_visible = ui_vis ? 1 : 0;
+        out_plan->ui_dirty_rect = to_abi_rect(ui_dirty);
+        out_plan->ui_live_bounds = to_abi_rect(ui_live);
+        if (is_ui_dirty && !ui_vis)
+            vk_ui_renderer_.commit_layered_cache();
+        else if (is_ui_dirty)
+            layered_vk_.prepared_ui_commit_pending = true;
+    }
+
+    return NEKOMOTE_OK;
+}
+
+nekomote_error WallpaperInstance::record_vk_bg(render_vk::Target target)
+{
+    if (backend_ != WallpaperBackend::Vulkan || !target.commands || !target.image_view ||
+        target.width != output_width_ || target.height != output_height_)
+    {
+        set_error(NEKOMOTE_ERROR_INVALID_INPUT, "invalid layered Vulkan background target");
+        return NEKOMOTE_ERROR_INVALID_INPUT;
+    }
+    const std::array<float, 4> clear = transparent_background_
+                                           ? std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}
+                                           : std::array<float, 4>{0.06f, 0.07f, 0.10f, 1.0f};
+    if (layered_vk_.prepared_has_bg_cmds && vk_background_renderer_)
+    {
+        vk_background_renderer_->render(target, {0, 0, 1, clear}, render_vk::TargetContents::Clear);
+    }
+    else if (vk_renderer_)
+    {
+        // 无壁纸图片时使用空背景渲染器清空纯色底图。
+        if (!vk_background_renderer_)
+        {
+            vk_background_renderer_ = std::make_unique<render_vk::Renderer>(vk_renderer_->create_peer());
+            vk_background_renderer_->reserve({8, 12, 2, 2});
+        }
+        vk_background_renderer_->prepare({});
+        vk_background_renderer_->render(target, {0, 0, 1, clear}, render_vk::TargetContents::Clear);
+    }
+
+    RenderFrame bg_frame{};
+    if (controller_.has_background() && controller_.current_instance())
+        bg_frame = controller_.current_instance()->background_frame();
+    const bool bg_fading = bg_frame.commands.size() > 1U;
+    layered_vk_.bg_valid = true;
+    layered_vk_.last_bg_renderer = vk_background_renderer_.get();
+    layered_vk_.last_bg_single_tex =
+        (!bg_fading && !bg_frame.commands.empty()) ? bg_frame.commands[0].texture.value : 0U;
+    layered_vk_.last_bg_producer = bg_frame.producer.get();
+    layered_vk_.last_bg_revision = bg_frame.revision;
+    layered_vk_.last_has_bg = layered_vk_.prepared_has_bg_cmds;
+    layered_vk_.last_bg_fading = bg_fading;
+    layered_vk_.last_transparent_bg = transparent_background_;
+    layered_vk_.last_w = output_width_;
+    layered_vk_.last_h = output_height_;
+    return NEKOMOTE_OK;
+}
+
+nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
+{
+    if (backend_ != WallpaperBackend::Vulkan || !vk_renderer_ || !target.commands ||
+        !target.image_view || target.width != output_width_ || target.height != output_height_)
+    {
+        set_error(NEKOMOTE_ERROR_INVALID_INPUT, "invalid layered Vulkan character target");
+        return NEKOMOTE_ERROR_INVALID_INPUT;
+    }
+    const int w = output_width_;
+    const int h = output_height_;
+    const float cx = static_cast<float>(w) * 0.5f;
+    const float cy = static_cast<float>(h) * 0.5f;
+    const std::array<float, 4> zero_clear{0.0f, 0.0f, 0.0f, 0.0f};
+    const bool in_crossfade = layered_vk_.prepared_in_crossfade && vk_previous_renderer_;
+    const float fade_alpha = layered_vk_.prepared_fade_alpha;
+    const float char_alpha =
+        in_crossfade ? fade_alpha
+                     : (controller_.switch_state() == application::SwitchState::Idle ? 1.0f
+                                                                                     : fade_alpha);
+    const bool mirror = controller_.mirror();
+
+    if (in_crossfade)
+    {
+        vk_previous_renderer_->render(
+            target,
+            {cx, cy, 1.0f, zero_clear, 1.0f - fade_alpha,
+             controller_.previous_program()->mirror()},
+            render_vk::TargetContents::Preserve);
+        vk_renderer_->render(target, {cx, cy, 1.0f, zero_clear, fade_alpha, mirror},
+                             render_vk::TargetContents::Preserve);
+    }
+    else
+    {
+        vk_renderer_->render(target, {cx, cy, 1.0f, zero_clear, char_alpha, mirror},
+                             render_vk::TargetContents::Preserve);
+    }
+
+    render_vk::ScreenRect char_bounds =
+        compute_visible_char_bounds(in_crossfade ? controller_.current_instance()->frame()
+                                                 : (!layered_vk_.prepared_char_verts.empty()
+                                                        ? RenderFrame{layered_vk_.prepared_char_verts,
+                                                                      controller_.current_instance()->frame().indices,
+                                                                      controller_.current_instance()->frame().commands}
+                                                        : controller_.current_instance()->frame()),
+                                    w, h, cx, cy, char_alpha, mirror);
+    if (in_crossfade)
+    {
+        char_bounds = union_screen_rect(
+            char_bounds,
+            compute_visible_char_bounds(controller_.previous_instance()->frame(), w, h, cx, cy,
+                                        1.0f - fade_alpha,
+                                        controller_.previous_program()->mirror()));
+    }
+    const auto surf = layered_vk_.char_surf;
+    layered_vk_.prev_local_char_bounds = {
+        std::clamp(char_bounds.left - surf.left, 0, surf.width()),
+        std::clamp(char_bounds.top - surf.top, 0, surf.height()),
+        std::clamp(char_bounds.right - surf.left, 0, surf.width()),
+        std::clamp(char_bounds.bottom - surf.top, 0, surf.height())};
+
+    layered_vk_.last_char_visible = true;
+    layered_vk_.last_in_crossfade = in_crossfade;
+    layered_vk_.last_mirror = mirror;
+    layered_vk_.last_char_alpha = char_alpha;
+    layered_vk_.last_char_renderer = vk_renderer_.get();
+    if (!in_crossfade && controller_.current_instance())
+    {
+        const RenderFrame raw = controller_.current_instance()->frame();
+        const auto verts = !layered_vk_.prepared_char_verts.empty()
+                               ? layered_vk_.prepared_char_verts
+                               : raw.vertices;
+        layered_vk_.last_presented_vertices.assign(verts.begin(), verts.end());
+        layered_vk_.last_commands.assign(raw.commands.begin(), raw.commands.end());
+        layered_vk_.last_mask_commands.assign(raw.mask_commands.begin(), raw.mask_commands.end());
+        layered_vk_.last_index_revision = raw.index_revision;
+        layered_vk_.last_indices_count = raw.indices.size();
+        layered_vk_.last_char_valid = true;
+    }
+    else
+    {
+        layered_vk_.last_char_valid = false;
+    }
+    return NEKOMOTE_OK;
+}
+
+nekomote_error WallpaperInstance::record_vk_ui(render_vk::Target target,
+                                               nekomote_vk_rect dirty_rect)
+{
+    if (backend_ != WallpaperBackend::Vulkan || !target.commands || !target.image_view ||
+        target.width != output_width_ || target.height != output_height_)
+    {
+        set_error(NEKOMOTE_ERROR_INVALID_INPUT, "invalid layered Vulkan UI target");
+        return NEKOMOTE_ERROR_INVALID_INPUT;
+    }
+    const render_vk::ScreenRect sr{dirty_rect.left, dirty_rect.top, dirty_rect.right,
+                                   dirty_rect.bottom};
+    vk_ui_renderer_.record_deferred_region(target, sr);
+    if (layered_vk_.prepared_ui_commit_pending)
+    {
+        vk_ui_renderer_.commit_layered_cache();
+        layered_vk_.prepared_ui_commit_pending = false;
+    }
+    return NEKOMOTE_OK;
+}
+#endif
 
 ui::Painter* WallpaperInstance::painter()
 {

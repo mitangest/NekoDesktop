@@ -60,6 +60,14 @@ class UiRenderer : public nekomote::ui::Painter
     std::size_t draw_call_count() const;
     void reset_draw_call_count();
 
+    // 分层 DirectComposition 增量 UI 合成接口：仅在文字/控件实际变化时录制脏区渲染命令。
+    void set_defer_recording(bool defer) noexcept;
+    void invalidate_layered_cache() noexcept;
+    bool check_layered_dirty(bool force_full, ScreenRect& out_dirty, ScreenRect& out_live_bounds,
+                             bool& out_visible);
+    void record_deferred_region(Target target, ScreenRect dirty_region);
+    void commit_layered_cache();
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

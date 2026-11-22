@@ -7,7 +7,9 @@
 ## [0.7.1] - 2026-11-22
 
 ### 独显跨卡呈现与鼠标移动防卡顿架构重构
-- **新增 `DCompVkPresenter`（Vulkan 1.4 -> 双单向硬件时间轴信号量 -> 异步 D3D11.4 / DirectComposition `FLIP_DISCARD` 呈现）**：彻底弃用 NVIDIA Optimus 下不支持硬件翻转且与鼠标光标精灵锁冲突的原生 `VK_KHR_win32_surface` + `WS_EX_LAYERED`（`SetLayeredWindowAttributes` GDI 重定向表面），改用 `VK_KHR_external_memory_win32`（4 组共享 NT 纹理槽）+ 双单向 `VK_KHR_external_semaphore_win32` 硬件时间轴信号量，交由独立异步 `Present` 工作线程执行跨卡 `CopyResource` 与 `CreateSwapChainForComposition`（`DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DXGI_ALPHA_MODE_PREMULTIPLIED`）翻转提交；将壁纸窗口切换为 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT` + `WS_DISABLED`，稳定锁定零拷贝 `Composed: Flip` 模式，彻底杜绝鼠标跨窗口边界改光标、在桌面移动或进出角色区域时 DWM 频繁升降级 MPO 硬件叠加平面及 `Present()` 同步阻塞引发的掉帧。
+- **新增 `DCompVkPresenter` 三层 DirectComposition 增量跨卡呈现架构（大幅降低独显与 DWM GPU 占用并根治边界掉帧）**：
+  - 彻底弃用 NVIDIA Optimus 下不支持硬件翻转且与鼠标光标精灵锁冲突的原生 `VK_KHR_win32_surface` + `WS_EX_LAYERED`（`SetLayeredWindowAttributes` GDI 重定向表面），改用 `VK_KHR_external_memory_win32` + 双单向 `VK_KHR_external_semaphore_win32` 硬件时间轴信号量与独立异步 `Present` 工作线程，将壁纸窗口切换为 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT` + `WS_DISABLED`。
+  - **三层视觉树拆分与按需运动脏区合成**：将全屏壁纸拆分为 `bg_visual`（`IDCompositionSurface` 静态背景层，稳态 `0 FPS`，消除每帧全屏 4K 壁纸重采样与跨卡传输）、`char_visual`（`256px` 档位紧凑角色表面 + `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` + `Present1` 逐三角形亚像素运动脏区提交，静止亚帧自动零开销跳过）与 `ui_visual`（`IDCompositionVirtualSurface` 稀疏虚拟表面 + `Trim`，未展开面板时仅在 FPS 读数 `4 Hz` 跳变时局部更新 `~136×34` 像素）；实测 `2560×1600 @ 180Hz` 混合显卡场景下 `dwm.exe` 与壁纸进程 GPU 占用大幅下降，同时彻底杜绝鼠标跨窗口边界改光标、在桌面移动或进出角色区域时的 MPO 升降级掉帧。
 - **独立线程 DirectComposition 输入拦截层与屏外停泊（根治高刷互动帧率抖动）**：移除对象级 `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` 与 `RIDEV_INPUTSINK`（`WM_INPUT`）；新增 `InputShieldWorker` 独立输入工作线程与 `256×256` `WS_EX_NOREDIRECTIONBITMAP` DirectComposition `1/255` Alpha 拦截窗，未悬停角色时采用屏外停泊（`-32000, -32000`）替代反复 `SW_HIDE / SWP_SHOWWINDOW` 重建 DWM 视觉树，将互动期间 1000Hz 鼠标消息与事件驱动遮挡扫描 100% 隔离出 Vulkan 渲染主线程，并对高刷拖拽平移差值补偿与滚轮/滑块配置落盘做防抖合并。
 - **高刷（`> 60 FPS`）稳帧锁相与 E-mote 亚帧平滑插值**：
   - 显式关闭活跃壁纸进程的 Windows 11 `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`（`0x4`）与后台降频（遮挡暂停时自动恢复 `EcoQoS`），解决非前台 GUI 窗口在设置超过 60 帧时被内核强制合并至 `15.625 ms`（`64 Hz`）造成帧率剧烈跳变的问题。
