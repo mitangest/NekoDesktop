@@ -267,8 +267,9 @@ static int create_swapchain(VkHostC* h, int w, int hgt)
     VkPresentModeKHR chosen_present_mode = VK_PRESENT_MODE_FIFO_KHR;
     uint32_t min_desired_images = 2;
 #ifdef _WIN32
-    /* Windows DWM 下 Progman 子窗口被前台窗口完全遮挡时，FIFO 交换链可能暂停翻转回收导致围栏超时；
-     * 宿主循环已自行按目标 FPS 定时节流，优先选用无阻塞的 MAILBOX 或 IMMEDIATE 呈现模式。 */
+    /* Windows 混合显卡 (Optimus dGPU -> iGPU DWM) 下，NVIDIA 驱动软件模拟的 MAILBOX 在跨显卡呈现与多刷新率屏幕
+     * 合成鼠标移动时易退化锁定至副屏半刷新率 (~30 FPS) 并拉高内核 DPC 延迟；宿主已采用高精度等待定时器锁帧，
+     * 优先选用原生 DXGI SyncInterval=0 直通的 IMMEDIATE 模式并分配 4 张交换链图像避免跨卡双缓冲饥饿。 */
     {
         uint32_t pm_count = 0;
         if (vkGetPhysicalDeviceSurfacePresentModesKHR(h->physical_device, h->surface, &pm_count,
@@ -290,14 +291,15 @@ static int create_swapchain(VkHostC* h, int w, int hgt)
                         else if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR)
                             has_immediate = 1;
                     }
-                    if (has_mailbox)
-                    {
-                        chosen_present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
-                        min_desired_images = 3;
-                    }
-                    else if (has_immediate)
+                    if (has_immediate)
                     {
                         chosen_present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+                        min_desired_images = 4;
+                    }
+                    else if (has_mailbox)
+                    {
+                        chosen_present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+                        min_desired_images = 4;
                     }
                 }
                 free(modes);
@@ -735,73 +737,15 @@ int vk_host_c_create_device(VkHostC* h)
     queue.queueCount = 1;
     queue.pQueuePriorities = &priority;
 
-    /* 检测驱动是否支持显存优先级与可分页设备本地显存（WDDM 下允许前台全屏游戏按需换出壁纸显存）。 */
-    int has_mem_prio_ext = 0;
-    int has_pageable_ext = 0;
-    uint32_t dev_ext_count = 0;
-    if (vkEnumerateDeviceExtensionProperties(h->physical_device, NULL, &dev_ext_count, NULL) ==
-            VK_SUCCESS &&
-        dev_ext_count > 0)
-    {
-        VkExtensionProperties* dev_exts = calloc(dev_ext_count, sizeof(*dev_exts));
-        if (dev_exts)
-        {
-            if (vkEnumerateDeviceExtensionProperties(h->physical_device, NULL, &dev_ext_count,
-                                                     dev_exts) == VK_SUCCESS)
-            {
-                for (uint32_t i = 0; i < dev_ext_count; ++i)
-                {
-                    if (strcmp(dev_exts[i].extensionName, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) ==
-                        0)
-                        has_mem_prio_ext = 1;
-                    else if (strcmp(dev_exts[i].extensionName,
-                                    VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME) == 0)
-                        has_pageable_ext = 1;
-                }
-            }
-            free(dev_exts);
-        }
-    }
-
-    int enable_pageable = 0;
-    if (has_mem_prio_ext && has_pageable_ext)
-    {
-        VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT q_pageable = {0};
-        q_pageable.sType =
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
-        VkPhysicalDeviceMemoryPriorityFeaturesEXT q_prio = {0};
-        q_prio.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
-        q_prio.pNext = &q_pageable;
-        VkPhysicalDeviceFeatures2 q_f2 = {0};
-        q_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        q_f2.pNext = &q_prio;
-        vkGetPhysicalDeviceFeatures2(h->physical_device, &q_f2);
-        if (q_prio.memoryPriority && q_pageable.pageableDeviceLocalMemory)
-            enable_pageable = 1;
-    }
-
-    const char* enabled_exts[3];
+    /* Windows WDDM 下启用 VK_EXT_pageable_device_local_memory 会在每次 vkQueueSubmit2 时触发驱动驻留性校验，
+     * 在独显高帧率跨卡呈现时易引入间歇性微卡顿；全屏应用遮挡已由宿主直接暂停至 0 FPS，此处保持固定设备本地显存。 */
+    const char* enabled_exts[1];
     uint32_t enabled_ext_count = 0;
     enabled_exts[enabled_ext_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
-
-    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable_feat = {0};
-    pageable_feat.sType =
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
-    pageable_feat.pageableDeviceLocalMemory = VK_TRUE;
-    VkPhysicalDeviceMemoryPriorityFeaturesEXT mem_prio_feat = {0};
-    mem_prio_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
-    mem_prio_feat.pNext = &pageable_feat;
-    mem_prio_feat.memoryPriority = VK_TRUE;
 
     VkPhysicalDeviceVulkan14Features features14 = {0};
     features14.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
     features14.pushDescriptor = VK_TRUE;
-    if (enable_pageable)
-    {
-        enabled_exts[enabled_ext_count++] = VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME;
-        enabled_exts[enabled_ext_count++] = VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME;
-        features14.pNext = &mem_prio_feat;
-    }
 
     VkPhysicalDeviceVulkan13Features features13 = {0};
     features13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
@@ -819,12 +763,8 @@ int vk_host_c_create_device(VkHostC* h)
     VK_CHECK(vkCreateDevice(h->physical_device, &info, NULL, &h->device), "create device");
     vkGetDeviceQueue(h->device, h->graphics_family, 0, &h->graphics_queue);
     h->memory_priority = 0.75f;
-    if (enable_pageable)
-    {
-        h->set_memory_priority = (PFN_vkSetDeviceMemoryPriorityEXT)vkGetDeviceProcAddr(
-            h->device, "vkSetDeviceMemoryPriorityEXT");
-        h->pageable_memory = h->set_memory_priority != NULL;
-    }
+    h->pageable_memory = 0;
+    h->set_memory_priority = NULL;
 
     VkCommandPoolCreateInfo pool = {0};
     pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;

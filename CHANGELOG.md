@@ -4,6 +4,17 @@
 
 ---
 
+## [0.7.1] - 2026-11-22
+
+### 独显跨卡呈现与鼠标移动防卡顿专项修复
+- **切换 Win32 Vulkan 交换链为 `IMMEDIATE` 四缓冲模式**：解决混合显卡（NVIDIA Optimus 独显渲染 -> AMD 核显主屏 DWM 合成 + 多刷新率屏幕）下，NVIDIA 驱动软件模拟 `MAILBOX` 在高帧率移动鼠标时退化锁定至副屏半刷新率（~30 FPS）并引发 `nvlddmkm.sys` 内核 DPC 延迟尖峰导致系统音频同步卡顿的问题。
+- **移除高频鼠标内核钩子与 `WM_INPUT` 唤醒风暴**：移除会随硬件光标移动（`OBJID_CURSOR`）每秒触发上千次跨进程回调的对象级 `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` 及 `RIDEV_INPUTSINK` 原始鼠标输入注册，改为严格随帧率周期调用一次 `GetCursorPos` 驱动全局目光跟随（待机降频期间每 `40 ms` 低频采样）。
+- **修复 Windows 11 跨 `Z-Band` 输入拦截窗重排风暴**：将透明输入拦截块扩展为 `64×64`，仅在隐藏转显现瞬间锚定一次 Z 序，移除跨 `ZBID_DEFAULT` / `ZBID_DESKTOP` 恒不成立的 `GW_HWNDNEXT` 邻接判定，并仅在光标靠近边缘 `12px` 时低频平移窗口，大幅削减鼠标划过角色时的 DWM 分层合成锁竞争。
+- **无限制帧率对齐屏幕物理刷新率与固定设备显存**：枚举显示器真实物理刷新率（`dmDisplayFrequency`，如 `180 Hz`），在壁纸设置“无限制”帧率时自动对齐目标屏幕刷新率上限，避免无意义超频渲染打满 PCIe 跨卡复制带宽；停用 WDDM `VK_EXT_pageable_device_local_memory` 逐次提交驻留性校验。
+- **`WASAPI` 实时音频线程保护**：为音频播放线程接入 Windows `avrt.dll` MMCSS（`Pro Audio`）实时多媒体调度优先级，彻底隔离显卡驱动与桌面合成负载对语音播放的影响。
+
+---
+
 ## [0.7.0] - 2026-11-19
 
 ### 架构与平台定制

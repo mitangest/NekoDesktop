@@ -631,6 +631,31 @@ struct Device::Impl
         const HRESULT hr_com = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool com_initialized = SUCCEEDED(hr_com);
 
+        // 注册 Windows MMCSS 实时音频线程优先级 (Pro Audio)，防止独显跨卡呈现或高频鼠标事件抢占导致音频卡顿。
+        using PfnAvSetMm = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+        using PfnAvRevertMm = BOOL(WINAPI*)(HANDLE);
+        HMODULE avrt = ::LoadLibraryW(L"avrt.dll");
+        PfnAvSetMm set_mm = nullptr;
+        PfnAvRevertMm revert_mm = nullptr;
+        if (avrt)
+        {
+            FARPROC raw_set = ::GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW");
+            FARPROC raw_rev = ::GetProcAddress(avrt, "AvRevertMmThreadCharacteristics");
+            if (raw_set)
+                std::memcpy(&set_mm, &raw_set, sizeof(set_mm));
+            if (raw_rev)
+                std::memcpy(&revert_mm, &raw_rev, sizeof(revert_mm));
+        }
+        DWORD mmcss_task = 0;
+        HANDLE mmcss_handle = set_mm ? set_mm(L"Pro Audio", &mmcss_task) : nullptr;
+        if (!mmcss_handle && set_mm)
+        {
+            mmcss_task = 0;
+            mmcss_handle = set_mm(L"Audio", &mmcss_task);
+        }
+        if (!mmcss_handle)
+            (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
         unsigned delay = 1;
         bool reported_unavailable = false;
         while (!quitting.load(std::memory_order_acquire))
@@ -656,6 +681,10 @@ struct Device::Impl
             delay = std::min(delay * 2, 30u);
         }
 
+        if (mmcss_handle && revert_mm)
+            (void)revert_mm(mmcss_handle);
+        if (avrt)
+            ::FreeLibrary(avrt);
         if (com_initialized)
             ::CoUninitialize();
     }

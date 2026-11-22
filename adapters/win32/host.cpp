@@ -94,12 +94,6 @@ using PfnWglCreateContextAttribsARB = HGLRC(WINAPI*)(HDC, HGLRC, const int*);
 #ifndef DWMWA_CLOAKED
 #define DWMWA_CLOAKED 14
 #endif
-#ifndef EVENT_OBJECT_CLOAKED
-#define EVENT_OBJECT_CLOAKED 0x8017
-#endif
-#ifndef EVENT_OBJECT_UNCLOAKED
-#define EVENT_OBJECT_UNCLOAKED 0x8018
-#endif
 
 void check(nekomote_error result, const char* operation)
 {
@@ -170,6 +164,7 @@ struct OutputInfo
     int y = 0;
     int width = 0;
     int height = 0;
+    int refresh_hz = 60;
     bool primary = false;
 };
 
@@ -190,6 +185,13 @@ BOOL CALLBACK enum_monitors_proc(HMONITOR monitor, HDC, LPRECT, LPARAM userdata)
     out.y = static_cast<int>(info.rcMonitor.top);
     out.width = w;
     out.height = h;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (::EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+        dm.dmDisplayFrequency > 1)
+    {
+        out.refresh_hz = std::clamp<int>(static_cast<int>(dm.dmDisplayFrequency), 30, 500);
+    }
     out.primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
     list->push_back(std::move(out));
     return TRUE;
@@ -831,7 +833,6 @@ class Host::Impl
     void create_input_shield();
     void destroy_graphics_and_windows() noexcept;
     void recover_desktop_or_graphics(bool force_full_rebuild) noexcept;
-    void register_raw_input();
     void initialize_gl();
 #if defined(NEKOMOTE_HAS_VULKAN)
     void initialize_vulkan();
@@ -847,7 +848,6 @@ class Host::Impl
     void show_tray_menu();
     void execute_tray_command(UINT cmd);
 
-    void handle_raw_mouse(const RAWMOUSE& mouse);
     void flush_coalesced_pointer();
     void forward_gaze_position(POINT pt);
     void update_input_shield(POINT pt);
@@ -880,7 +880,6 @@ class Host::Impl
     HANDLE instance_mutex_ = nullptr;
     HANDLE frame_timer_ = nullptr;
     HWINEVENTHOOK sys_event_hook_ = nullptr;
-    HWINEVENTHOOK obj_event_hook_ = nullptr;
     HWND minimizing_hwnd_ = nullptr;
     UINT taskbar_created_msg_ = 0;
     HICON custom_tray_icon_ = nullptr;
@@ -894,7 +893,6 @@ class Host::Impl
     bool session_unavailable_ = false;
     bool output_occluded_ = false;
     bool occlusion_dirty_ = true;
-    bool raw_mouse_dirty_ = false;
     bool drag_pointer_dirty_ = false;
     bool modal_menu_open_ = false;
     bool host_unavailable_ = false;
@@ -916,8 +914,9 @@ class Host::Impl
     Clock::time_point next_output_retry_{};
     Clock::time_point next_recovery_attempt_{};
     Clock::time_point next_occlusion_poll_{};
+    Clock::time_point next_occlusion_debounce_{};
     Clock::time_point next_zorder_check_{};
-    Clock::time_point last_pointer_flush_{};
+    Clock::time_point next_idle_pointer_poll_{};
 };
 
 Host::Impl* Host::Impl::active_instance_ = nullptr;
@@ -1087,39 +1086,6 @@ LRESULT Host::Impl::handle_message(HWND window, UINT msg, WPARAM wp, LPARAM lp) 
             {
             }
             return 0;
-        case WM_INPUT:
-        {
-            if (options_.input != InputMode::interactive || options_.frames != 0 || !wallpaper_ ||
-                host_unavailable_)
-                break;
-            UINT size = 0;
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wold-style-cast"
-            auto raw_handle = reinterpret_cast<HRAWINPUT>(lp);
-#pragma GCC diagnostic pop
-            if (::GetRawInputData(raw_handle, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) ==
-                    0 &&
-                size > 0 && size <= 256)
-            {
-                alignas(RAWINPUT) std::array<std::uint8_t, 256> buffer{};
-                if (::GetRawInputData(raw_handle, RID_INPUT, buffer.data(), &size,
-                                      sizeof(RAWINPUTHEADER)) == size)
-                {
-                    const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer.data());
-                    if (raw->header.dwType == RIM_TYPEMOUSE)
-                    {
-                        try
-                        {
-                            handle_raw_mouse(raw->data.mouse);
-                        }
-                        catch (...)
-                        {
-                        }
-                    }
-                }
-            }
-            break;
-        }
         case WM_TIMER:
             if (wp == kModalRenderTimerId && modal_menu_open_ && !recreating_window_ && !closed_)
             {
@@ -1232,8 +1198,8 @@ void Host::Impl::create_control_window()
         throw std::runtime_error("cannot create Win32 control window");
 }
 
-void CALLBACK Host::Impl::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG id_object,
-                                         LONG id_child, DWORD, DWORD) noexcept
+void CALLBACK Host::Impl::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG, LONG, DWORD,
+                                         DWORD) noexcept
 {
     Impl* self = active_instance_;
     if (!self || self->options_.mode != HostMode::wallpaper)
@@ -1253,30 +1219,8 @@ void CALLBACK Host::Impl::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, 
         self->occlusion_dirty_ = true;
         return;
     }
-    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MOVESIZEEND ||
-        event == EVENT_OBJECT_REORDER)
+    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MOVESIZEEND)
     {
-        self->occlusion_dirty_ = true;
-        return;
-    }
-    if (id_object != OBJID_WINDOW || id_child != CHILDID_SELF || !hwnd)
-        return;
-    if (hwnd == self->hwnd_ || hwnd == self->input_hwnd_ || hwnd == self->control_hwnd_)
-        return;
-
-    if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY ||
-        event == EVENT_OBJECT_CLOAKED || event == EVENT_OBJECT_UNCLOAKED ||
-        event == EVENT_OBJECT_LOCATIONCHANGE)
-    {
-        if (event != EVENT_OBJECT_DESTROY && ::GetAncestor(hwnd, GA_ROOT) != hwnd)
-            return;
-        if (event == EVENT_OBJECT_LOCATIONCHANGE && !self->output_occluded_)
-        {
-            RECT rc{};
-            if (::GetWindowRect(hwnd, &rc) && (rc.right - rc.left) < self->width_ - 16 &&
-                (rc.bottom - rc.top) < self->height_ - 96)
-                return;
-        }
         self->occlusion_dirty_ = true;
     }
 }
@@ -1285,10 +1229,10 @@ void Host::Impl::install_occlusion_hooks() noexcept
 {
     if (options_.mode != HostMode::wallpaper || options_.frames != 0 || !options_.capture.empty())
         return;
+    // 仅挂接极低频系统级焦点/拖拽结束/最小化事件；严禁挂接 EVENT_OBJECT_LOCATIONCHANGE 等对象级全局钩子，
+    // 否则每次硬件鼠标移动 (OBJID_CURSOR) 都会触发上千次 win32k 内核跨进程回调与 DWM 抢占造成独显与音频卡顿。
     constexpr DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     sys_event_hook_ = ::SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
-                                        &Impl::win_event_proc, 0, 0, flags);
-    obj_event_hook_ = ::SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_UNCLOAKED, nullptr,
                                         &Impl::win_event_proc, 0, 0, flags);
 }
 
@@ -1298,11 +1242,6 @@ void Host::Impl::uninstall_occlusion_hooks() noexcept
     {
         (void)::UnhookWinEvent(sys_event_hook_);
         sys_event_hook_ = nullptr;
-    }
-    if (obj_event_hook_)
-    {
-        (void)::UnhookWinEvent(obj_event_hook_);
-        obj_event_hook_ = nullptr;
     }
 }
 
@@ -1553,12 +1492,12 @@ void Host::Impl::create_input_shield()
     wc.lpszClassName = kInputShieldClass;
     (void)::RegisterClassExW(&wc);
 
-    // 24x24 顶层超轻量透明拦截块（Alpha=1/255 视觉完全不可见），Z 序严格置于 Progman 正上方、
-    // 一切普通应用窗口下方：平时隐藏（SW_HIDE）零开销透传给桌面图标与框选；仅当指针位于露出的
-    // 角色或 UI 控件上时跟随光标显现并独占点击/拖拽/滚轮，彻底避免桌面蓝框框选与连带拖动图标。
+    // 64x64 顶层超轻量透明拦截块（Alpha=1/255 视觉完全不可见），置于普通应用窗口底部、桌面层上方：
+    // 平时隐藏（SW_HIDE）零开销透传给桌面图标与框选；仅当指针位于露出的角色或 UI 控件上时显现，
+    // 并仅在光标靠近边缘时低频平移，大幅降低鼠标移动期间 SetWindowPos 触发的 DWM 分层树重算开销。
     const DWORD ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     input_hwnd_ = ::CreateWindowExW(ex_style, kInputShieldClass, L"NekoMoteInputShield", WS_POPUP,
-                                    output_.x, output_.y, 24, 24, nullptr, nullptr, wc.hInstance,
+                                    output_.x, output_.y, 64, 64, nullptr, nullptr, wc.hInstance,
                                     this);
     if (!input_hwnd_)
     {
@@ -1729,20 +1668,6 @@ void Host::Impl::recover_desktop_or_graphics(bool force_full_rebuild) noexcept
         need_desktop_reattach_ = true;
         next_recovery_attempt_ = Clock::now() + std::chrono::seconds(2);
     }
-}
-
-void Host::Impl::register_raw_input()
-{
-    if (options_.input != InputMode::interactive || options_.frames != 0 || !control_hwnd_)
-        return;
-    RAWINPUTDEVICE rid{};
-    rid.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
-    rid.usUsage = 0x02;     // HID_USAGE_GENERIC_MOUSE
-    rid.dwFlags = RIDEV_INPUTSINK;
-    rid.hwndTarget = control_hwnd_;
-    if (!::RegisterRawInputDevices(&rid, 1, sizeof(rid)))
-        std::fputs("[win32] warning: RegisterRawInputDevices failed; desktop pointer disabled\n",
-                   stderr);
 }
 
 void Host::Impl::initialize_gl()
@@ -2392,30 +2317,40 @@ void Host::Impl::update_input_shield(POINT pt)
         return;
     }
 
-    const int sx = static_cast<int>(pt.x) - 12;
-    const int sy = static_cast<int>(pt.y) - 12;
-    HWND desktop_anchor =
-        desktop_target_.def_view ? ::GetAncestor(desktop_target_.def_view, GA_ROOT) : nullptr;
-    if (!desktop_anchor)
-        desktop_anchor = desktop_target_.progman;
+    constexpr int kShieldSize = 64;
+    constexpr int kShieldHalf = kShieldSize / 2;
+    constexpr int kShieldMargin = 12;
 
-    const bool ordered = desktop_anchor && (::GetWindow(input_hwnd_, GW_HWNDNEXT) == desktop_anchor);
-    if (!input_shield_visible_ || !ordered)
+    if (!input_shield_visible_)
     {
+        // 仅在由隐藏转为显现瞬间设置一次 Z 序；Windows 11 中桌面层上方常驻 UWP/XAML 沉浸式频段窗口，
+        // 禁止在每次鼠标移动时检查 GW_HWNDNEXT == Progman，否则跨 Z-Band 恒不相等会导致每帧重复触发
+        // SetWindowPos(..., SWP_SHOWWINDOW) + UpdateWindow 引发 DWM 合成锁抖动。
+        const int sx = static_cast<int>(pt.x) - kShieldHalf;
+        const int sy = static_cast<int>(pt.y) - kShieldHalf;
+        HWND desktop_anchor =
+            desktop_target_.def_view ? ::GetAncestor(desktop_target_.def_view, GA_ROOT) : nullptr;
+        if (!desktop_anchor)
+            desktop_anchor = desktop_target_.progman;
         HWND prev = desktop_anchor ? ::GetWindow(desktop_anchor, GW_HWNDPREV) : nullptr;
         while (prev && prev == input_hwnd_)
             prev = ::GetWindow(prev, GW_HWNDPREV);
-        (void)::SetWindowPos(input_hwnd_, prev ? prev : HWND_TOP, sx, sy, 24, 24,
-                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        (void)::UpdateWindow(input_hwnd_);
+        (void)::SetWindowPos(input_hwnd_, prev ? prev : HWND_TOP, sx, sy, kShieldSize, kShieldSize,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING);
         input_shield_visible_ = true;
         shield_x_ = sx;
         shield_y_ = sy;
     }
-    else if (sx != shield_x_ || sy != shield_y_)
+    else if (pt.x < shield_x_ + kShieldMargin ||
+             pt.x >= shield_x_ + kShieldSize - kShieldMargin ||
+             pt.y < shield_y_ + kShieldMargin ||
+             pt.y >= shield_y_ + kShieldSize - kShieldMargin)
     {
-        (void)::SetWindowPos(input_hwnd_, nullptr, sx, sy, 24, 24,
-                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+        const int sx = static_cast<int>(pt.x) - kShieldHalf;
+        const int sy = static_cast<int>(pt.y) - kShieldHalf;
+        (void)::SetWindowPos(input_hwnd_, nullptr, sx, sy, kShieldSize, kShieldSize,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOSENDCHANGING |
+                                 SWP_NOREDRAW);
         shield_x_ = sx;
         shield_y_ = sy;
     }
@@ -2460,31 +2395,22 @@ void Host::Impl::handle_interactive_wheel(short wheel_delta)
     wake_if_idle();
 }
 
-void Host::Impl::handle_raw_mouse(const RAWMOUSE&)
-{
-    // 高回报率鼠标每秒可产生上千条 WM_INPUT，此处仅置脏标记并在每轮消息泵末尾合并处理一次，消除高频碰撞测试卡顿。
-    raw_mouse_dirty_ = true;
-}
-
 void Host::Impl::flush_coalesced_pointer()
 {
     if (options_.input != InputMode::interactive || options_.frames != 0 || host_unavailable_ ||
         !wallpaper_)
     {
-        raw_mouse_dirty_ = false;
         return;
     }
     POINT pt{};
     if (!::GetCursorPos(&pt))
         return;
-    if (!raw_mouse_dirty_ && pt.x == last_polled_cursor_.x && pt.y == last_polled_cursor_.y)
+    if (pt.x == last_polled_cursor_.x && pt.y == last_polled_cursor_.y)
         return;
 
-    raw_mouse_dirty_ = false;
-    last_pointer_flush_ = Clock::now();
     last_polled_cursor_ = pt;
 
-    // 全局被动视线跟随：无论鼠标移至桌面、其他应用窗口还是 UI 控件，角色目光均持续跟随。
+    // 按帧率节奏同步采样一次全局光标坐标：零 WM_INPUT 内核唤醒风暴，同时保持桌面、应用窗口与控件上的平滑目光跟随。
     forward_gaze_position(pt);
 
     const bool inside_monitor = pt.x >= output_.x && pt.x < output_.x + width_ &&
@@ -2593,10 +2519,14 @@ void Host::Impl::refresh_availability()
     const auto now_check = Clock::now();
     if (options_.mode == HostMode::wallpaper && options_.frames == 0 && options_.capture.empty())
     {
-        if (occlusion_dirty_ || now_check >= next_occlusion_poll_)
+        const bool instant_unocclude = output_occluded_ && minimizing_hwnd_ != nullptr;
+        const bool due_dirty =
+            occlusion_dirty_ && (instant_unocclude || now_check >= next_occlusion_debounce_);
+        if (due_dirty || now_check >= next_occlusion_poll_)
         {
             occlusion_dirty_ = false;
-            next_occlusion_poll_ = now_check + std::chrono::milliseconds(500);
+            next_occlusion_debounce_ = now_check + std::chrono::milliseconds(100);
+            next_occlusion_poll_ = now_check + std::chrono::milliseconds(300);
             const bool was_occluded = output_occluded_;
             output_occluded_ = !session_unavailable_ && output_present_ && is_output_occluded();
             if (output_occluded_ != was_occluded)
@@ -2818,10 +2748,14 @@ void Host::Impl::render()
     const int fps = nekomote_wallpaper_fps_limit(wallpaper_);
     if (fps < 0)
         throw std::runtime_error("invalid wallpaper FPS limit");
-    if (fps > 0)
+    // 桌面合成受目标显示器物理刷新率限制；选择“无限制”(fps==0) 时在正式壁纸模式下对齐目标屏幕刷新率（如 180Hz），
+    // 避免独显无意义渲染数百帧丢弃画面而打满跨显卡 PCIe DMA 带宽并拉高驱动 DPC 导致鼠标与音频卡顿。
+    const int effective_fps =
+        (fps > 0) ? fps : (live_mode ? std::max(output_.refresh_hz, 60) : 0);
+    if (effective_fps > 0)
     {
         const auto period = std::chrono::duration_cast<Clock::duration>(
-            std::chrono::duration<double>(1.0 / static_cast<double>(fps)));
+            std::chrono::duration<double>(1.0 / static_cast<double>(effective_fps)));
         next_frame_ += period;
         const auto finished_now = Clock::now();
         if (next_frame_ <= finished_now)
@@ -2853,7 +2787,6 @@ void Host::Impl::run()
     create_control_window();
     create_window();
     initialize_wallpaper();
-    register_raw_input();
     install_occlusion_hooks();
     setup_tray_icon();
 
@@ -2896,9 +2829,15 @@ void Host::Impl::run()
             update_output_topology();
         refresh_availability();
 
-        if (!host_unavailable_ && !interactive_button_held_ && raw_mouse_dirty_ &&
-            (Clock::now() - last_pointer_flush_) >= std::chrono::milliseconds(4))
-            flush_coalesced_pointer();
+        if (!host_unavailable_ && idle_wait_ && !interactive_button_held_)
+        {
+            const auto poll_now = Clock::now();
+            if (poll_now >= next_idle_pointer_poll_)
+            {
+                next_idle_pointer_poll_ = poll_now + std::chrono::milliseconds(40);
+                flush_coalesced_pointer();
+            }
+        }
 
         tick_frame_if_due();
         if (!closed_ && options_.frames == 0)
@@ -2909,10 +2848,14 @@ void Host::Impl::run()
 
         if (!host_unavailable_ && frame_timer_)
         {
+            const auto now_wait = Clock::now();
+            const auto target_wake =
+                idle_wait_ ? std::min(next_frame_, now_wait + std::chrono::milliseconds(40))
+                           : next_frame_;
             const auto remaining_ns =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(next_frame_ - Clock::now())
+                std::chrono::duration_cast<std::chrono::nanoseconds>(target_wake - now_wait)
                     .count();
-            if (remaining_ns > 600000)
+            if (remaining_ns > 100000)
             {
                 const auto clamped_ns = std::min<std::int64_t>(remaining_ns, 250'000'000LL);
                 LARGE_INTEGER due{};

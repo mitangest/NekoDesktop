@@ -11,13 +11,13 @@
 ```mermaid
 flowchart TD
     Win32Host["adapters/win32 (Windows 11 原生壁纸/桌宠宿主)"]
-    HostVK["src/host_vulkan (Win32 Surface / MAILBOX 交换链 / 可分页显存)"]
+    HostVK["src/host_vulkan (Win32 Surface / IMMEDIATE 四缓冲交换链)"]
     HostGPU["src/host_gpu (SetupAPI & WDDM LUID 显卡枚举)"]
     HostSession["src/host_session (WTS 锁屏 / 休眠 / 息屏监听)"]
     ABI["src/abi (C ABI 封装 WallpaperInstance)"]
     App["src/application (AssetCatalog / WallpaperController / 原子配置)"]
     UI["src/ui (DirectWrite 字库 / 自绘圆角侧边栏 / FPS 浮层)"]
-    Audio["src/audio (WASAPI 事件驱动播放 & 口型 RMS)"]
+    Audio["src/audio (WASAPI + MMCSS Pro Audio 播放 & 口型 RMS)"]
     RenderVK["src/render_vk (Vulkan 1.4 Core 模型与 UI 渲染器)"]
     RenderGL["src/render_gl (OpenGL 3.3 Core 备用与参考后端)"]
     AssetIO["src/asset_io (.nkm 容器 / PNG 裁剪加载 / 内存 FLAC 解码)"]
@@ -55,18 +55,18 @@ flowchart TD
 2. **Windows 11 24H2 / 26H2+ 分层桌面**：`Progman` 带有 `WS_EX_NOREDIRECTIONBITMAP`，且同时直接持有子窗口 `SHELLDLL_DefView`（桌面图标层）与 `WorkerW`（静态壁纸层）。渲染窗口 `hwnd_` 开启 `WS_EX_LAYERED`（调用 `SetLayeredWindowAttributes` 分配独立 DWM 重定向表面供 Vulkan 交换链呈现），作为 `Progman` 子窗口精确插入在 **`SHELLDLL_DefView` 紧后方、`WorkerW` 前方**。
 3. **传统桌面回退（Win10 / Win11 23H2）**：将 `hwnd_` 挂载至顶层 `WorkerW` 兄弟窗口之下。
 
-### 2.2 `24×24` 动态透明输入拦截层（零框选冲突）
+### 2.2 `64×64` 动态透明输入拦截层（零框选冲突 & 低频平移）
 
-为解决桌面壁纸领域常见的“拖拽角色时桌面出现蓝色框选框、连带拖走重合位置的桌面图标”难题，宿主额外创建了一个 `24×24` 像素、`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`（`Alpha = 1/255`，肉眼完全透明）的顶层轻量窗口 `input_hwnd_`：
+为解决桌面壁纸领域常见的“拖拽角色时桌面出现蓝色框选框、连带拖走重合位置的桌面图标”难题，宿主额外创建了一个 `64×64` 像素、`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`（`Alpha = 1/255`，肉眼完全透明）的顶层轻量窗口 `input_hwnd_`：
 
 - **空白桌面区域**：`input_hwnd_` 处于 `SW_HIDE` 隐藏状态，鼠标事件 100% 原生直达 `SysListView32`（框选桌面、拖拽图标零开销、零延迟）。
-- **悬停角色或控制面板**：当光标下方的顶层窗口确认为桌面层，且 `nekomote_wallpaper_hit_test`（带帧级包围盒 `O(1)` 预筛的三角形精确命中检测）返回命中角色或面板时，`input_hwnd_` 跟随光标显现于桌面锚点正上方，独占接收左键点击、长按拖拽与滚轮缩放。
+- **悬停角色或控制面板**：当光标下方的顶层窗口确认为桌面层，且 `nekomote_wallpaper_hit_test`（带帧级包围盒 `O(1)` 预筛的三角形精确命中检测）返回命中角色或面板时，`input_hwnd_` 仅在由隐藏转为显现瞬间设置一次 Z 序锚定于普通应用窗口底部、桌面层上方（规避 Windows 11 跨 `ZBID_DEFAULT` / `ZBID_DESKTOP` 频段恒不邻接导致的每帧重排），随后仅在光标靠近拦截块边缘 `12px` 时低频平移（`SWP_NOZORDER | SWP_NOREDRAW`），独占接收左键点击、长按拖拽与滚轮缩放。
 - **外部框选保护**：若左键最初是在空白桌面按下的（用户正在框选桌面），即使框选途中滑过角色身体，`input_hwnd_` 也保持隐藏绝不中途抢夺焦点。
 
-### 2.3 全局目光跟随与鼠标事件合并
+### 2.3 零内核唤醒风暴的全局目光跟随
 
-- 通过在隐藏控制窗口 `control_hwnd_` 上注册 `RIDEV_INPUTSINK` 原始鼠标输入（`WM_INPUT`），即使当前前台激活的是浏览器或其他全屏外的普通窗口，角色目光依然平滑跟随全局光标。
-- 针对 1000Hz–8000Hz 电竞鼠标的高频 `WM_INPUT` 洪水，消息回调仅置位 `raw_mouse_dirty_` 脏标记，在帧渲染前与至少 `4 ms` 节流窗口处合并采样一次；拖拽角色或控件期间的 `WM_MOUSEMOVE` 同样合并至帧率定时器到期时处理，确保帧率严格锁定在目标上限。
+- 严禁注册 `RIDEV_INPUTSINK`（`WM_INPUT`）或对象级 `EVENT_OBJECT_LOCATIONCHANGE` 全局钩子——否则 1000Hz–8000Hz 电竞鼠标每次移动都会触发上千次 `win32k` 内核跨进程回调与 `dwm.exe` 合成锁抢占。
+- 宿主严格按照目标帧率周期（使用 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` 亚毫秒级等待定时器，待机降频期间每 `40 ms` 低频轮询）在每帧推进前同步调用一次 `GetCursorPos` 更新全局视线坐标与悬停命中测试；拖拽角色或控件期间的 `WM_MOUSEMOVE` 同样合并至帧定时器到期时统一处理，确保帧率严格锁定在目标上限（“无限制”档位自动对齐目标显示器物理刷新率，如 `180 Hz`）。
 
 ---
 
@@ -105,9 +105,9 @@ sequenceDiagram
 - **Synchronization2**：统一使用 `VkImageMemoryBarrier2`、`VkMemoryBarrier2` 与 `vkQueueSubmit2` 管理跨通道读写依赖。
 - **包围盒精确裁剪**：在 CPU 准备阶段通过连续顶点区间（`VertexSpan`）快速计算角色与 UI 脏区域包围盒，缩小 `renderArea` 与 `scissor`，大幅降低 2K/4K 高分屏下的透明像素填充带宽。
 
-### 4.2 全屏遮挡自动暂停、可分页显存与内存压缩
-- **智能遮挡暂停**：结合 `SetWinEventHook`（监听窗口最大化、最小化起始 `EVENT_SYSTEM_MINIMIZESTART`、位置与挂起变化）、`DWMWA_CLOAKED`（排除虚拟桌面或后台 UWP 挂起窗口）与 `SHQueryUserNotificationState`（识别独占全屏 D3D/Vulkan 游戏），并白名单排除任务栏托盘菜单与系统飞出层。一旦目标屏幕被完全遮挡：
+### 4.2 混合显卡跨卡呈现优化、全屏遮挡自动暂停与实时音频压缩
+- **Optimus 混合显卡 `IMMEDIATE` 四缓冲呈现**：在笔记本双显卡混合输出（如 NVIDIA 独显渲染并经 PCIe 跨卡输出至 AMD 核显驱动的高刷主屏 DWM）场景下，优先选用直通 DXGI `SyncInterval = 0` 的 `VK_PRESENT_MODE_IMMEDIATE_KHR` 并分配 4 张交换链图像，配合固定常驻设备本地显存（不启用 `VK_EXT_pageable_device_local_memory` 逐帧驻留校验），彻底规避驱动软件模拟 `MAILBOX` 在高刷屏移动鼠标时退化锁半刷新率（~30 FPS）及内核 DPC 飙升。
+- **智能遮挡暂停**：结合低频系统级 `SetWinEventHook`（仅监听焦点切换、拖拽结束与最小化起止 `EVENT_SYSTEM_MINIMIZESTART`）+ `300 ms` 轻量轮询、`DWMWA_CLOAKED`（排除虚拟桌面或后台 UWP 挂起窗口）与 `SHQueryUserNotificationState`（识别独占全屏 D3D/Vulkan 游戏），并白名单排除任务栏托盘菜单与系统飞出层。一旦目标屏幕被完全遮挡：
   1. 立即暂停动画推进、GPU 渲染与 `WASAPI` 音频流（CPU / GPU 占用归零）；
-  2. 调用 `vkSetDeviceMemoryPriorityEXT` 将 Vulkan 设备本地显存优先级由 `0.75` 下调至 `0.10`，允许前台大型游戏无感换出壁纸显存；
-  3. 开启主线程 Windows 11 `EcoQoS`（`ThreadPowerThrottling`）能效模式；当遮挡窗口最小化或切回桌面瞬间立即恢复。
-- **按需内存 FLAC 语音解码**：角色加载阶段仅预计算口型同步 RMS 包络并保留原始内存 FLAC 压缩字节流，立即释放数十 MB 的未压缩 `float` PCM 数组；仅当触发点击/待机语音时由 `WASAPI` 工作线程在内存中实时解码当前单条语音，播放完毕立即释放。
+  2. 开启主线程 Windows 11 `EcoQoS`（`ThreadPowerThrottling`）能效模式；当遮挡窗口最小化或切回桌面瞬间零防抖立即恢复。
+- **按需内存 FLAC 语音解码与 MMCSS 保护**：角色加载阶段仅预计算口型同步 RMS 包络并保留原始内存 FLAC 压缩字节流，立即释放数十 MB 的未压缩 `float` PCM 数组；触发点击/待机语音时由注册了 Windows MMCSS（`Pro Audio`）实时优先级的 `WASAPI` 工作线程在内存中实时解码当前单条语音，播放完毕立即释放。
