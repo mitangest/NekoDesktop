@@ -226,6 +226,7 @@ float WallpaperInstance::volume() const noexcept
 nekomote_error WallpaperInstance::set_seed(std::uint32_t seed)
 {
     controller_cfg_.seed = seed;
+    deterministic_seed_set_ = (seed != 0U);
     return NEKOMOTE_OK;
 }
 
@@ -254,6 +255,7 @@ nekomote_error WallpaperInstance::set_paused(bool paused)
     paused_ = paused;
     if (paused)
     {
+        primary_button_down_ = false;
         panel_.volume_dragging = false;
         ui_context_.cancel_pointer_input();
         flush_deferred_config_save();
@@ -270,9 +272,14 @@ nekomote_error WallpaperInstance::set_output_available(bool available)
     output_unavailable_ = !available;
     if (!available)
     {
+        primary_button_down_ = false;
         panel_.volume_dragging = false;
         ui_context_.cancel_pointer_input();
         flush_deferred_config_save();
+    }
+    else
+    {
+        note_user_interaction();
     }
     presentation_dirty_ = true;
     controller_.set_output_unavailable(output_unavailable_);
@@ -287,6 +294,7 @@ nekomote_error WallpaperInstance::set_ui_open(bool open)
     {
         panel_.sidebar.open = open;
         presentation_dirty_ = true;
+        note_user_interaction();
     }
     return NEKOMOTE_OK;
 }
@@ -770,6 +778,11 @@ void WallpaperInstance::flush_deferred_config_save() noexcept
         {
         }
     }
+}
+
+void WallpaperInstance::note_user_interaction() noexcept
+{
+    last_interaction_time_ = std::chrono::steady_clock::now();
 }
 
 nekomote_error WallpaperInstance::check_session()
@@ -1377,13 +1390,12 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
         layered_vk_.last_h = h;
     }
 
-    // 2. 评估角色紧凑表面与逐三角形亚像素运动脏区，仅向 DWM 提交实际位移包围盒。
+    // 2. 评估角色紧凑表面与时空自适应多瓦片脏区，仅向 DWM 提交实际可见位移的不重叠矩形数组。
     const RenderFrame current_frame =
         in_crossfade ? controller_.current_instance()->frame()
                      : interpolate_character_frame(controller_.current_instance(),
                                                    controller_.current_instance()->frame());
     layered_vk_.prepared_char_verts = current_frame.vertices;
-    vk_renderer_->prepare(current_frame);
     if (in_crossfade)
     {
         controller_.previous_instance()->prepare_frame();
@@ -1415,6 +1427,7 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
     {
         out_plan->char_visible = 0;
         out_plan->char_dirty = (force_refresh || layered_vk_.last_char_visible) ? 1 : 0;
+        out_plan->char_dirty_rect_count = 0;
         layered_vk_.last_char_visible = false;
         layered_vk_.last_char_valid = false;
         layered_vk_.prev_local_char_bounds = {};
@@ -1422,8 +1435,8 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
     else
     {
         out_plan->char_visible = 1;
-        constexpr int kSurfPad = 48;
-        constexpr int kBucket = 256;
+        constexpr int kSurfPad = 16;
+        constexpr int kBucket = 64;
         const int raw_w = char_bounds.width() + kSurfPad * 2;
         const int raw_h = char_bounds.height() + kSurfPad * 2;
         const int bucket_w =
@@ -1436,12 +1449,12 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
         bool need_resize = force_refresh || cur_w <= 0 || cur_h <= 0 ||
                            layered_vk_.char_surf.left < 0 || layered_vk_.char_surf.top < 0 ||
                            layered_vk_.char_surf.right > w || layered_vk_.char_surf.bottom > h ||
-                           char_bounds.width() + 16 > cur_w || char_bounds.height() + 16 > cur_h;
+                           char_bounds.width() + 8 > cur_w || char_bounds.height() + 8 > cur_h;
         if (!need_resize)
         {
-            if (bucket_w <= cur_w - kBucket || bucket_h <= cur_h - kBucket)
+            if (bucket_w <= cur_w - kBucket * 2 || bucket_h <= cur_h - kBucket * 2)
             {
-                if (++layered_vk_.shrink_hold_frames >= 90)
+                if (++layered_vk_.shrink_hold_frames >= 120)
                     need_resize = true;
             }
             else
@@ -1450,8 +1463,8 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
             }
         }
 
-        int target_w = need_resize ? bucket_w : cur_w;
-        int target_h = need_resize ? bucket_h : cur_h;
+        const int target_w = need_resize ? bucket_w : cur_w;
+        const int target_h = need_resize ? bucket_h : cur_h;
         bool need_recenter = need_resize;
         if (!need_recenter)
         {
@@ -1496,10 +1509,32 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
             std::clamp(char_bounds.right - surf.left, 0, target_w),
             std::clamp(char_bounds.bottom - surf.top, 0, target_h)};
 
+        // 交互活跃态（指针移动/按住拖拽/触摸反应播放/语音口型/侧边栏动画）启用 0.04px 超高精度满帧率呈现；
+        // 非互动静置待机态对比上次实际呈现顶点采用 0.45px 半像素感知门控，消除呼吸微颤引发的 180Hz 无效跨卡风暴，
+        // 同时保证眨眼、大幅飘发及鼠标移动瞬间零延迟以满 180Hz 响应。
+        const auto now_tp = std::chrono::steady_clock::now();
+        const bool recent_input =
+            primary_button_down_ || panel_.icon.dragging || panel_.sidebar.dragging ||
+            panel_.volume_dragging ||
+            (last_interaction_time_.time_since_epoch().count() != 0 &&
+             (now_tp - last_interaction_time_) < std::chrono::milliseconds(550));
+        const auto* cur_inst = controller_.current_instance();
+        const bool active_reaction =
+            cur_inst && (cur_inst->reaction_phase() != application::ReactionPhase::Idle);
+        const bool active_speech = (audio_device_ && audio_device_->snapshot().rms > 0.005f);
+        const bool active_ui_anim =
+            panel_.sidebar.open || ui::has_pending_animation(panel_.icon, panel_.sidebar);
+        const bool high_precision =
+            deterministic_seed_set_ || recent_input || active_reaction || active_speech ||
+            active_ui_anim || in_crossfade;
+        const float pos_eps = high_precision ? 0.04f : 0.50f;
+        const float col_eps = high_precision ? 0.002f : 0.006f;
+        const bool bg_forced_char_refresh = (!transparent_background_ && bg_dirty);
+
         const bool can_diff_triangles =
-            !force_refresh && !surf_changed && !in_crossfade && layered_vk_.last_char_valid &&
-            layered_vk_.last_char_visible && !layered_vk_.last_in_crossfade &&
-            layered_vk_.last_mirror == mirror &&
+            !force_refresh && !surf_changed && !bg_forced_char_refresh && !in_crossfade &&
+            layered_vk_.last_char_valid && layered_vk_.last_char_visible &&
+            !layered_vk_.last_in_crossfade && layered_vk_.last_mirror == mirror &&
             std::abs(layered_vk_.last_char_alpha - char_alpha) <= 0.001f &&
             layered_vk_.last_char_renderer == vk_renderer_.get() &&
             current_frame.index_revision != 0 &&
@@ -1518,12 +1553,13 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
             const auto* pv = layered_vk_.last_presented_vertices.data();
             for (std::size_t i = 0; i < nv; ++i)
             {
-                if (std::abs(cv[i].x - pv[i].x) > 0.04f || std::abs(cv[i].y - pv[i].y) > 0.04f ||
+                if (std::abs(cv[i].x - pv[i].x) > pos_eps ||
+                    std::abs(cv[i].y - pv[i].y) > pos_eps ||
                     std::abs(cv[i].u - pv[i].u) > 1e-5f || std::abs(cv[i].v - pv[i].v) > 1e-5f ||
-                    std::abs(cv[i].color[0] - pv[i].color[0]) > 0.002f ||
-                    std::abs(cv[i].color[1] - pv[i].color[1]) > 0.002f ||
-                    std::abs(cv[i].color[2] - pv[i].color[2]) > 0.002f ||
-                    std::abs(cv[i].color[3] - pv[i].color[3]) > 0.002f)
+                    std::abs(cv[i].color[0] - pv[i].color[0]) > col_eps ||
+                    std::abs(cv[i].color[1] - pv[i].color[1]) > col_eps ||
+                    std::abs(cv[i].color[2] - pv[i].color[2]) > col_eps ||
+                    std::abs(cv[i].color[3] - pv[i].color[3]) > col_eps)
                 {
                     layered_vk_.moved_flags_scratch[i] = 1U;
                     any_vert_moved = true;
@@ -1533,45 +1569,65 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
             if (!any_vert_moved)
             {
                 out_plan->char_dirty = 0;
+                out_plan->char_dirty_rect_count = 0;
             }
             else
             {
                 const auto* idx = current_frame.indices.data();
                 const std::size_t n_idx = current_frame.indices.size();
-                bool any_mask_moved = false;
-                for (const auto& mcmd : current_frame.mask_commands)
+                constexpr std::size_t kMaxTrackedMasks = 64;
+                std::array<std::uint8_t, kMaxTrackedMasks> mask_moved_flags{};
+                bool overflow_mask_moved = false;
+                for (std::size_t mi = 0; mi < current_frame.masks.size(); ++mi)
                 {
-                    const std::size_t end =
-                        static_cast<std::size_t>(mcmd.first_index) + mcmd.index_count;
-                    if (end > n_idx)
+                    const auto& mdef = current_frame.masks[mi];
+                    const std::size_t mend =
+                        static_cast<std::size_t>(mdef.first_command) + mdef.command_count;
+                    if (mend > current_frame.mask_commands.size())
                         continue;
-                    for (std::size_t i = mcmd.first_index; i < end; ++i)
+                    bool this_mask_moved = false;
+                    for (std::size_t mc = mdef.first_command; mc < mend && !this_mask_moved; ++mc)
                     {
-                        const std::uint32_t vi = idx[i];
-                        if (vi < nv && layered_vk_.moved_flags_scratch[vi] != 0U)
+                        const auto& mcmd = current_frame.mask_commands[mc];
+                        const std::size_t end =
+                            static_cast<std::size_t>(mcmd.first_index) + mcmd.index_count;
+                        if (end > n_idx)
+                            continue;
+                        for (std::size_t i = mcmd.first_index; i < end; ++i)
                         {
-                            any_mask_moved = true;
-                            break;
+                            const std::uint32_t vi = idx[i];
+                            if (vi < nv && layered_vk_.moved_flags_scratch[vi] != 0U)
+                            {
+                                this_mask_moved = true;
+                                break;
+                            }
                         }
                     }
-                    if (any_mask_moved)
-                        break;
+                    if (this_mask_moved)
+                    {
+                        if (mi < kMaxTrackedMasks)
+                            mask_moved_flags[mi] = 1U;
+                        else
+                            overflow_mask_moved = true;
+                    }
                 }
 
-                float min_sx = static_cast<float>(w);
-                float min_sy = static_cast<float>(h);
-                float max_sx = 0.0f;
-                float max_sy = 0.0f;
-                bool has_tri = false;
-                const auto include_vert = [&](const RenderVertex& v) noexcept
+                // 将角色表面划分为最多 32x32 的瓦片网格，并在每个脏瓦片内记录精确像素边界；
+                // 随后合并同行相邻及跨行同列跨度的瓦片，生成严格两两不重叠（Zero-Overlap）的 Present1 脏矩形数组。
+                constexpr int kMaxGridDim = 32;
+                const int tile_w = std::max(64, (target_w + kMaxGridDim - 1) / kMaxGridDim);
+                const int tile_h = std::max(64, (target_h + kMaxGridDim - 1) / kMaxGridDim);
+                const int cols = std::clamp((target_w + tile_w - 1) / tile_w, 1, kMaxGridDim);
+                const int rows = std::clamp((target_h + tile_h - 1) / tile_h, 1, kMaxGridDim);
+
+                struct DirtyTile
                 {
-                    const float sx = mirror ? (cx - v.x) : (cx + v.x);
-                    const float sy = cy + v.y;
-                    min_sx = std::min(min_sx, sx);
-                    max_sx = std::max(max_sx, sx);
-                    min_sy = std::min(min_sy, sy);
-                    max_sy = std::max(max_sy, sy);
+                    int l{0}, t{0}, r{0}, b{0};
+                    bool dirty{false};
                 };
+                std::array<DirtyTile, kMaxGridDim * kMaxGridDim> grid{};
+                bool has_dirty_tile = false;
+                render_vk::ScreenRect total_dirty{};
 
                 for (const auto& cmd : current_frame.commands)
                 {
@@ -1579,7 +1635,11 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
                         static_cast<std::size_t>(cmd.first_index) + cmd.index_count;
                     if (end > n_idx)
                         continue;
-                    const bool force_cmd = any_mask_moved && cmd.mask.valid();
+                    const bool force_cmd =
+                        cmd.mask.valid() &&
+                        ((cmd.mask.value - 1U < kMaxTrackedMasks)
+                             ? (mask_moved_flags[cmd.mask.value - 1U] != 0U)
+                             : overflow_mask_moved);
                     for (std::size_t i = cmd.first_index; i + 2 < end; i += 3)
                     {
                         const std::uint32_t i0 = idx[i];
@@ -1595,38 +1655,174 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
                             layered_vk_.moved_flags_scratch[i1] == 0U &&
                             layered_vk_.moved_flags_scratch[i2] == 0U)
                             continue;
-                        has_tri = true;
-                        include_vert(pv[i0]);
-                        include_vert(pv[i1]);
-                        include_vert(pv[i2]);
-                        include_vert(cv[i0]);
-                        include_vert(cv[i1]);
-                        include_vert(cv[i2]);
+
+                        float t_min_x = static_cast<float>(w);
+                        float t_min_y = static_cast<float>(h);
+                        float t_max_x = 0.0f;
+                        float t_max_y = 0.0f;
+                        const auto acc = [&](const RenderVertex& v) noexcept
+                        {
+                            const float sx = mirror ? (cx - v.x) : (cx + v.x);
+                            const float sy = cy + v.y;
+                            t_min_x = std::min(t_min_x, sx);
+                            t_max_x = std::max(t_max_x, sx);
+                            t_min_y = std::min(t_min_y, sy);
+                            t_max_y = std::max(t_max_y, sy);
+                        };
+                        acc(pv[i0]);
+                        acc(pv[i1]);
+                        acc(pv[i2]);
+                        acc(cv[i0]);
+                        acc(cv[i1]);
+                        acc(cv[i2]);
+
+                        const int tl = std::clamp(
+                            static_cast<int>(std::floor(t_min_x)) - 3 - surf.left, 0, target_w);
+                        const int tt = std::clamp(
+                            static_cast<int>(std::floor(t_min_y)) - 3 - surf.top, 0, target_h);
+                        const int tr = std::clamp(
+                            static_cast<int>(std::ceil(t_max_x)) + 3 - surf.left, 0, target_w);
+                        const int tb = std::clamp(
+                            static_cast<int>(std::ceil(t_max_y)) + 3 - surf.top, 0, target_h);
+                        if (tr <= tl || tb <= tt)
+                            continue;
+
+                        total_dirty = union_screen_rect(total_dirty, {tl, tt, tr, tb});
+                        const int c0 = std::clamp(tl / tile_w, 0, cols - 1);
+                        const int c1 = std::clamp((tr - 1) / tile_w, 0, cols - 1);
+                        const int r0 = std::clamp(tt / tile_h, 0, rows - 1);
+                        const int r1 = std::clamp((tb - 1) / tile_h, 0, rows - 1);
+                        for (int gr = r0; gr <= r1; ++gr)
+                        {
+                            const int gy0 = std::max(tt, gr * tile_h);
+                            const int gy1 = std::min(tb, std::min(target_h, (gr + 1) * tile_h));
+                            if (gy1 <= gy0)
+                                continue;
+                            for (int gc = c0; gc <= c1; ++gc)
+                            {
+                                const int gx0 = std::max(tl, gc * tile_w);
+                                const int gx1 =
+                                    std::min(tr, std::min(target_w, (gc + 1) * tile_w));
+                                if (gx1 <= gx0)
+                                    continue;
+                                auto& cell = grid[static_cast<std::size_t>(gr * cols + gc)];
+                                if (!cell.dirty)
+                                {
+                                    cell = {gx0, gy0, gx1, gy1, true};
+                                    has_dirty_tile = true;
+                                }
+                                else
+                                {
+                                    cell.l = std::min(cell.l, gx0);
+                                    cell.t = std::min(cell.t, gy0);
+                                    cell.r = std::max(cell.r, gx1);
+                                    cell.b = std::max(cell.b, gy1);
+                                }
+                            }
+                        }
                     }
                 }
 
-                if (!has_tri)
+                if (!has_dirty_tile || total_dirty.empty())
                 {
                     out_plan->char_dirty = 0;
+                    out_plan->char_dirty_rect_count = 0;
                 }
                 else
                 {
-                    const int dl = std::clamp(static_cast<int>(std::floor(min_sx)) - 4 - surf.left,
-                                              0, target_w);
-                    const int dt_y = std::clamp(
-                        static_cast<int>(std::floor(min_sy)) - 4 - surf.top, 0, target_h);
-                    const int dr = std::clamp(static_cast<int>(std::ceil(max_sx)) + 4 - surf.left,
-                                              0, target_w);
-                    const int db = std::clamp(static_cast<int>(std::ceil(max_sy)) + 4 - surf.top, 0,
-                                              target_h);
-                    if (dr <= dl || db <= dt_y)
+                    struct GridSpan
                     {
-                        out_plan->char_dirty = 0;
+                        int r_end{0};
+                        int c_begin{0};
+                        int c_end{0};
+                        render_vk::ScreenRect rect{};
+                    };
+                    std::array<GridSpan, kMaxGridDim * (kMaxGridDim / 2 + 1)> spans{};
+                    std::size_t span_count = 0;
+
+                    for (int gr = 0; gr < rows; ++gr)
+                    {
+                        int gc = 0;
+                        while (gc < cols)
+                        {
+                            if (!grid[static_cast<std::size_t>(gr * cols + gc)].dirty)
+                            {
+                                ++gc;
+                                continue;
+                            }
+                            const int c_begin = gc;
+                            render_vk::ScreenRect run_rc{};
+                            while (gc < cols &&
+                                   grid[static_cast<std::size_t>(gr * cols + gc)].dirty)
+                            {
+                                const auto& cell =
+                                    grid[static_cast<std::size_t>(gr * cols + gc)];
+                                run_rc = union_screen_rect(run_rc,
+                                                           {cell.l, cell.t, cell.r, cell.b});
+                                ++gc;
+                            }
+                            const int c_end = gc - 1;
+                            bool merged = false;
+                            for (std::size_t si = 0; si < span_count; ++si)
+                            {
+                                if (spans[si].r_end == gr - 1 && spans[si].c_begin == c_begin &&
+                                    spans[si].c_end == c_end)
+                                {
+                                    spans[si].r_end = gr;
+                                    spans[si].rect = union_screen_rect(spans[si].rect, run_rc);
+                                    merged = true;
+                                    break;
+                                }
+                            }
+                            if (!merged && span_count < spans.size())
+                            {
+                                spans[span_count++] = {gr, c_begin, c_end, run_rc};
+                            }
+                        }
+                    }
+
+                    out_plan->char_dirty = 1;
+                    out_plan->char_dirty_rect = to_abi_rect(total_dirty);
+                    if (span_count > 0 &&
+                        span_count <= static_cast<std::size_t>(NEKOMOTE_VK_MAX_DIRTY_RECTS))
+                    {
+                        out_plan->char_dirty_rect_count = static_cast<int32_t>(span_count);
+                        for (std::size_t si = 0; si < span_count; ++si)
+                            out_plan->char_dirty_rects[si] = to_abi_rect(spans[si].rect);
                     }
                     else
                     {
-                        out_plan->char_dirty = 1;
-                        out_plan->char_dirty_rect = {dl, dt_y, dr, db};
+                        // 脏瓦片分布过于零散时，按不重叠网格行带归并至最多 NEKOMOTE_VK_MAX_DIRTY_RECTS 个条带矩形。
+                        const int rows_per_band = std::max(
+                            1, (rows + NEKOMOTE_VK_MAX_DIRTY_RECTS - 1) /
+                                   NEKOMOTE_VK_MAX_DIRTY_RECTS);
+                        int32_t band_out = 0;
+                        for (int r0 = 0;
+                             r0 < rows && band_out < NEKOMOTE_VK_MAX_DIRTY_RECTS;
+                             r0 += rows_per_band)
+                        {
+                            const int r1 = std::min(rows, r0 + rows_per_band);
+                            render_vk::ScreenRect band_rc{};
+                            for (int gr = r0; gr < r1; ++gr)
+                            {
+                                for (int gc = 0; gc < cols; ++gc)
+                                {
+                                    const auto& cell =
+                                        grid[static_cast<std::size_t>(gr * cols + gc)];
+                                    if (cell.dirty)
+                                        band_rc = union_screen_rect(
+                                            band_rc, {cell.l, cell.t, cell.r, cell.b});
+                                }
+                            }
+                            if (!band_rc.empty())
+                                out_plan->char_dirty_rects[band_out++] = to_abi_rect(band_rc);
+                        }
+                        if (band_out == 0)
+                        {
+                            out_plan->char_dirty_rects[0] = to_abi_rect(total_dirty);
+                            band_out = 1;
+                        }
+                        out_plan->char_dirty_rect_count = band_out;
                     }
                 }
             }
@@ -1636,11 +1832,18 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
             out_plan->char_dirty = 1;
             const render_vk::ScreenRect full_surf_local{0, 0, target_w, target_h};
             const render_vk::ScreenRect combined =
-                surf_changed ? full_surf_local
-                             : union_screen_rect(layered_vk_.prev_local_char_bounds, local_full);
-            out_plan->char_dirty_rect =
+                (surf_changed || bg_forced_char_refresh)
+                    ? full_surf_local
+                    : union_screen_rect(layered_vk_.prev_local_char_bounds, local_full);
+            const nekomote_vk_rect single =
                 to_abi_rect(combined.empty() ? full_surf_local : combined);
+            out_plan->char_dirty_rect = single;
+            out_plan->char_dirty_rect_count = 1;
+            out_plan->char_dirty_rects[0] = single;
         }
+
+        if (out_plan->char_dirty != 0)
+            vk_renderer_->prepare(current_frame);
     }
 
     presentation_dirty_ = false;
@@ -2030,6 +2233,13 @@ nekomote_error WallpaperInstance::pointer_move(double x, double y,
     if (!initialized_)
         return NEKOMOTE_OK;
     presentation_dirty_ = true;
+    if (!has_last_pointer_ || std::abs(x - last_pointer_x_) + std::abs(y - last_pointer_y_) >= 0.5)
+    {
+        last_pointer_x_ = x;
+        last_pointer_y_ = y;
+        has_last_pointer_ = true;
+        note_user_interaction();
+    }
     const float px = static_cast<float>(x);
     const float py = static_cast<float>(y);
     ui_context_.mouse_move(x, y);
@@ -2047,6 +2257,10 @@ nekomote_error WallpaperInstance::pointer_enter(double x, double y)
     if (!initialized_)
         return NEKOMOTE_OK;
     presentation_dirty_ = true;
+    last_pointer_x_ = x;
+    last_pointer_y_ = y;
+    has_last_pointer_ = true;
+    note_user_interaction();
     ui_context_.mouse_move(x, y);
     (void)ui_captures_mouse();
     const float cx = static_cast<float>(x) - static_cast<float>(output_width_) * .5f;
@@ -2057,10 +2271,12 @@ nekomote_error WallpaperInstance::pointer_enter(double x, double y)
 
 nekomote_error WallpaperInstance::pointer_leave()
 {
+    primary_button_down_ = false;
     panel_.volume_dragging = false;
     if (!initialized_)
         return NEKOMOTE_OK;
     presentation_dirty_ = true;
+    note_user_interaction();
     controller_.pointer_leave();
     return NEKOMOTE_OK;
 }
@@ -2070,6 +2286,7 @@ nekomote_error WallpaperInstance::touch(float x, float y)
     if (!initialized_ || paused_ || minimized_ || panel_.locked)
         return NEKOMOTE_OK;
     presentation_dirty_ = true;
+    note_user_interaction();
     ui_context_.mouse_move(x, y);
     if (ui_captures_mouse())
         return NEKOMOTE_OK;
@@ -2082,9 +2299,12 @@ nekomote_error WallpaperInstance::touch(float x, float y)
 nekomote_error WallpaperInstance::mouse_button(int button, int action,
                                                application::WallpaperController::PointerTime now)
 {
+    if (button == 0)
+        primary_button_down_ = (action == 1);
     if (!initialized_)
         return NEKOMOTE_OK;
     presentation_dirty_ = true;
+    note_user_interaction();
     ui_context_.mouse_button(button, action);
     if (ui_captures_mouse() || panel_.locked || paused_ || minimized_)
     {
@@ -2108,6 +2328,7 @@ nekomote_error WallpaperInstance::mouse_scroll(double amount)
     if (!initialized_)
         return NEKOMOTE_OK;
     presentation_dirty_ = true;
+    note_user_interaction();
     ui_context_.mouse_scroll(amount);
     if (ui_captures_mouse())
         return NEKOMOTE_OK;
@@ -2135,6 +2356,7 @@ nekomote_error WallpaperInstance::key(int key, int action)
     if (action != 1 || !initialized_)
         return NEKOMOTE_OK;
     presentation_dirty_ = true;
+    note_user_interaction();
     switch (key)
     {
         case NEKOMOTE_KEY_SPACE:
@@ -2193,6 +2415,7 @@ nekomote_error WallpaperInstance::key(int key, int action)
 nekomote_error WallpaperInstance::switch_character(int index)
 {
     presentation_dirty_ = true;
+    note_user_interaction();
     controller_.request_switch_character(index);
     return NEKOMOTE_OK;
 }
@@ -2200,6 +2423,7 @@ nekomote_error WallpaperInstance::switch_character(int index)
 nekomote_error WallpaperInstance::switch_background(int index)
 {
     presentation_dirty_ = true;
+    note_user_interaction();
     controller_.request_switch_background(index);
     return NEKOMOTE_OK;
 }
@@ -2207,6 +2431,7 @@ nekomote_error WallpaperInstance::switch_background(int index)
 nekomote_error WallpaperInstance::clear_background()
 {
     presentation_dirty_ = true;
+    note_user_interaction();
     controller_.request_clear_background();
     return NEKOMOTE_OK;
 }
@@ -2214,6 +2439,7 @@ nekomote_error WallpaperInstance::clear_background()
 nekomote_error WallpaperInstance::fit()
 {
     presentation_dirty_ = true;
+    note_user_interaction();
     if (output_width_ > 0 && output_height_ > 0)
         controller_.fit_to_output(output_width_, output_height_);
     return NEKOMOTE_OK;
@@ -2222,6 +2448,7 @@ nekomote_error WallpaperInstance::fit()
 nekomote_error WallpaperInstance::reset()
 {
     presentation_dirty_ = true;
+    note_user_interaction();
     controller_.reset();
     return NEKOMOTE_OK;
 }

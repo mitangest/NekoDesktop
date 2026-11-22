@@ -149,6 +149,7 @@ class WallpaperInstance
     void handle_background_poll();
     nekomote_error check_session();
     void flush_deferred_config_save() noexcept;
+    void note_user_interaction() noexcept;
     RenderFrame interpolate_character_frame(const application::SessionInstance* inst,
                                             RenderFrame raw);
 
@@ -241,6 +242,12 @@ class WallpaperInstance
     } subtick_;
     bool deferred_config_save_{false};
     std::chrono::steady_clock::time_point deferred_save_deadline_{};
+    std::chrono::steady_clock::time_point last_interaction_time_{};
+    double last_pointer_x_{0.0};
+    double last_pointer_y_{0.0};
+    bool has_last_pointer_{false};
+    bool primary_button_down_{false};
+    bool deterministic_seed_set_{false};
 #if defined(NEKOMOTE_HAS_VULKAN)
     struct LayeredVkState
     {

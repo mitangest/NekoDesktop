@@ -504,6 +504,11 @@ extern "C"
         int32_t bottom;
     } nekomote_vk_rect;
 
+    enum
+    {
+        NEKOMOTE_VK_MAX_DIRTY_RECTS = 12,
+    };
+
     typedef struct nekomote_vk_layer_plan
     {
         int32_t bg_dirty;
@@ -513,6 +518,8 @@ extern "C"
         int32_t char_visible;
         nekomote_vk_rect char_surface_rect;
         nekomote_vk_rect char_dirty_rect;
+        int32_t char_dirty_rect_count;
+        nekomote_vk_rect char_dirty_rects[NEKOMOTE_VK_MAX_DIRTY_RECTS];
 
         int32_t ui_dirty;
         int32_t ui_visible;

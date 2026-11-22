@@ -52,6 +52,7 @@ class DCompVkPresenter
                              nekomote_vk_target* out_target) noexcept;
     void record_bg_blit() noexcept;
     void record_clear_rect(nekomote_vk_rect screen_rect) noexcept;
+    void record_prepare_char_backdrop(nekomote_vk_rect char_surface_rect) noexcept;
     void record_char_blit(nekomote_vk_rect char_surface_rect) noexcept;
     void record_ui_blit(nekomote_vk_rect ui_dirty_rect) noexcept;
     int present_layered(const nekomote_vk_layer_plan& plan) noexcept;

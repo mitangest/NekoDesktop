@@ -2470,8 +2470,8 @@ void Host::Impl::initialize_wallpaper()
     }
     if (options_.no_save)
         check(nekomote_wallpaper_set_no_save(wallpaper_, 1), "set no-save");
-    if (options_.frames != 0)
-        check(nekomote_wallpaper_set_seed(wallpaper_, 1), "set diagnostic seed");
+    check(nekomote_wallpaper_set_seed(wallpaper_, options_.frames != 0 ? 1U : 0U),
+          "set session seed");
     if (options_.mode == HostMode::mascot)
         check(nekomote_wallpaper_set_transparent_background(wallpaper_, 1),
               "enable mascot transparent backdrop");
@@ -3429,7 +3429,7 @@ void Host::Impl::render()
             }
             if (plan.char_dirty != 0 && plan.char_visible != 0)
             {
-                vk_presenter_.record_clear_rect(plan.char_surface_rect);
+                vk_presenter_.record_prepare_char_backdrop(plan.char_surface_rect);
                 check(nekomote_wallpaper_record_vk_char(wallpaper_, target),
                       "record Vulkan character");
                 vk_presenter_.record_char_blit(plan.char_surface_rect);
