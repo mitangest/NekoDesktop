@@ -8,15 +8,15 @@
 
 - **原生 Windows 11 桌面层无缝融合**
   - 原生兼容 **Windows 11 24H2 / 26H2+** 新版分层 `Progman`（`WS_EX_NOREDIRECTIONBITMAP`）架构，同时向下兼容传统 `WorkerW` 桌面层级。
-  - **零干扰桌面交互**：采用 `64×64`（`Alpha = 1/255`）动态透明输入拦截窗口，平时完全隐藏零开销，鼠标框选空白桌面、双击桌面图标丝滑无阻；仅当光标悬停于角色或控制面板时自动显现并仅在靠近边缘时低频平移，拦截点击、拖拽与滚轮缩放，彻底杜绝拖拽角色时连带框选或拖走桌面图标。
-  - **零唤醒风暴全局目光跟随**：按目标帧率节奏同步采样一次全局光标坐标，无需注册高频 `WM_INPUT` 原始输入或对象级钩子，即使使用 1000Hz–8000Hz 电竞鼠标在桌面或其他应用窗口快速移动，依然零内核抢占平滑跟随视线。
-  - **跨进程防死锁与桌面崩溃自愈**：系统托盘通信运行于独立后台线程（`TrayIconWorker`），挂载桌面后自动解绑跨进程 `AttachThreadInput`，彻底杜绝 `explorer.exe` 同步消息死锁；当资源管理器重启或显卡表面丢失时，自动等待 `SHELLDLL_DefView` 就绪并毫秒级无损替换 `VkSurfaceKHR` 恢复壁纸。
-- **Vulkan 1.4 Core 现代渲染管线**
+  - **零干扰桌面交互**：采用 `96×96`（`Alpha = 1/255`）动态透明输入拦截窗口，平时完全隐藏零系统调用开销，鼠标框选空白桌面、双击桌面图标丝滑无阻；仅当光标悬停于角色或控制面板时通过纯内存窗口几何遍历显现拦截层，彻底杜绝拖拽角色时连带框选桌面图标或触发跨进程 `WM_NCHITTEST` 阻塞。
+  - **零唤醒风暴全局目光跟随**：按目标帧率节奏同步采样一次全局光标坐标，屏蔽 `QS_MOUSEMOVE` 提前唤醒帧定时器，即使使用 1000Hz–8000Hz 电竞鼠标快速滑动，依然零内核抢占平滑跟随视线。
+  - **跨进程防死锁与桌面崩溃自愈**：系统托盘通信运行于独立后台线程（`TrayIconWorker`），挂载桌面后自动解绑跨进程 `AttachThreadInput`，彻底杜绝 `explorer.exe` 同步消息死锁；当资源管理器重启时，自动等待 `SHELLDLL_DefView` 就绪并毫秒级无损重新挂载 DirectComposition 视觉树恢复壁纸。
+- **Vulkan 1.4 Core + DirectComposition 现代渲染与呈现管线**
   - 全面采用 **Dynamic Rendering**（无 `VkRenderPass`/`VkFramebuffer`）、**Push Descriptors**（零描述符池分配）与 **Synchronization2**（`vkCmdPipelineBarrier2` / `vkQueueSubmit2`），SPIR-V 1.6 着色器编译期嵌入二进制。
-  - 精确计算角色与 UI 包围盒 `renderArea` / `scissor` 裁剪区域，角色切换时合并全部图集纹理至单次命令提交；固定常驻设备本地显存，消除 WDDM 逐帧驻留校验微卡顿。
+  - **WDDM 硬件跨卡翻转呈现（`DCompVkPresenter`）**：通过 `VK_KHR_external_memory_win32` 与共享硬件时间轴围栏直通 `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DirectComposition`（配合 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT` 零 GDI 重定向窗口），在混合显卡笔记本上直接启用 WDDM 硬件跨适配器扫描输出（CASO），根治独显滑动鼠标卡顿。
 - **极致低占用与智能遮挡暂停**
   - **全屏/最大化应用自动暂停**：基于低频系统级 `SetWinEventHook` + `DWMWA_CLOAKED` + `SHQueryUserNotificationState` 监测目标屏幕遮挡，全屏游戏或最大化窗口遮挡桌面时自动降至 **0 GPU / 0 CPU** 暂停渲染并切入 Windows 11 `EcoQoS` 能效模式，任务栏托盘菜单等系统局部弹层不误停；最小化或 `Win+D` 回到桌面瞬间零延迟恢复。
-  - **混合显卡零卡顿跨卡呈现**：解耦上一帧 Vulkan 围栏等待与输入循环，配合 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` 亚毫秒高精度帧定时器、`VK_PRESENT_MODE_IMMEDIATE_KHR` 四缓冲交换链及目标屏幕物理刷新率（如 `180 Hz`）自动封顶，根治 Optimus 独显跨卡呈现掉帧与高回报率鼠标移动卡顿。
+  - **亚毫秒高精度帧率锁相**：解耦上一帧 Vulkan 围栏等待与输入循环，配合 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` 高精度帧定时器、3 组异步共享纹理槽位及目标屏幕物理刷新率（如 `180 Hz`）自动封顶，帧时间平稳丝滑。
   - **按需内存语音解码与实时音频保护**：角色语音库常驻保留压缩态内存 FLAC 字节流与预计算口型 RMS，由注册了 Windows MMCSS（`Pro Audio`）实时优先级的原生 `WASAPI` 事件驱动线程在播放时零磁盘 I/O 按需解码、播完即释，降低约 `45–60 MB` 常驻内存并杜绝音频破音卡顿。
 - **内置纯中文交互面板与系统托盘**
   - 支持多角色分组切换（含平滑跨角色淡入淡出）、静态与分时段动态背景切换、音量与静音调节、位置锁定、帧率上限（30 / 60 / 120 / 无限制）、帧率监测浮层、**多显示器实时切换**、**多显卡（核显/独显）实时热切换**及一键优雅退出。

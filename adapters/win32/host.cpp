@@ -16,7 +16,7 @@
 #include <shellapi.h>
 
 #if defined(NEKOMOTE_HAS_VULKAN)
-#include <nekomote/host_vulkan/host.h>
+#include "dcomp_vk_presenter.hpp"
 #endif
 
 #include <algorithm>
@@ -586,6 +586,66 @@ bool is_desktop_surface_window(HWND hwnd, HWND our_hwnd, HWND our_shield) noexce
     return false;
 }
 
+// 纯内存 Z 序窗口几何遍历：不调用 WindowFromPoint，彻底杜绝向第三方窗口或 explorer.exe 发送同步跨进程 WM_NCHITTEST 消息。
+bool is_point_covered_above_desktop(POINT pt, HWND desktop_anchor, HWND progman, HWND our_hwnd,
+                                    HWND our_shield, HWND our_control) noexcept
+{
+    int guard = 0;
+    for (HWND cur = ::GetTopWindow(nullptr); cur && guard < 512;
+         cur = ::GetWindow(cur, GW_HWNDNEXT), ++guard)
+    {
+        if (cur == desktop_anchor || cur == progman)
+            return false;
+        if (cur == our_hwnd || cur == our_shield || cur == our_control)
+            continue;
+        if (!::IsWindowVisible(cur) || ::IsIconic(cur))
+            continue;
+
+        RECT rc{};
+        if (!::GetWindowRect(cur, &rc) || !::PtInRect(&rc, pt))
+            continue;
+
+        if (is_desktop_surface_window(cur, our_hwnd, our_shield))
+            return false;
+
+        const LONG_PTR ex = ::GetWindowLongPtrW(cur, GWL_EXSTYLE);
+        if ((ex & WS_EX_TRANSPARENT) != 0)
+            continue;
+        if ((ex & WS_EX_LAYERED) != 0)
+        {
+            COLORREF cr = 0;
+            BYTE alpha = 255;
+            DWORD lwa_flags = 0;
+            if (::GetLayeredWindowAttributes(cur, &cr, &alpha, &lwa_flags) &&
+                (lwa_flags & LWA_ALPHA) != 0 && alpha == 0)
+            {
+                continue;
+            }
+        }
+
+        DWORD cloaked = 0;
+        if (SUCCEEDED(::DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+            cloaked != 0)
+        {
+            continue;
+        }
+
+        RECT ext_rc{};
+        if (SUCCEEDED(
+                ::DwmGetWindowAttribute(cur, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_rc, sizeof(ext_rc))))
+        {
+            ext_rc.left -= 4;
+            ext_rc.top -= 4;
+            ext_rc.right += 4;
+            ext_rc.bottom += 4;
+            if (!::PtInRect(&ext_rc, pt))
+                continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 HICON create_tray_hicon(const std::string& assets_dir)
 {
     if (!assets_dir.empty())
@@ -872,7 +932,7 @@ class Host::Impl
     HDC dc_ = nullptr;
     HGLRC gl_context_ = nullptr;
 #if defined(NEKOMOTE_HAS_VULKAN)
-    VkHostC vk_host_{};
+    DCompVkPresenter vk_presenter_;
 #endif
     nekomote_wallpaper* wallpaper_ = nullptr;
     std::unique_ptr<nekomote::host_session::Monitor> session_monitor_;
@@ -1398,15 +1458,32 @@ void Host::Impl::create_window(const DesktopHostTarget* pre_resolved)
     (void)::RegisterClassExW(&wc);
 
     const bool offscreen_diag = !options_.capture.empty() || options_.frames != 0;
+    const bool use_dcomp_vk = (options_.backend == Backend::vulkan);
     DWORD style = WS_POPUP;
     DWORD ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
     if (!offscreen_diag)
     {
-        if (options_.mode == HostMode::mascot)
-            ex_style |= WS_EX_TOPMOST | WS_EX_LAYERED;
+        if (use_dcomp_vk)
+        {
+            // Vulkan + DirectComposition 路径：使用 WS_EX_NOREDIRECTIONBITMAP 零 GDI 重定向表面，
+            // 壁纸层同时携带 WS_EX_TRANSPARENT 让内核 SpeedHitTest 直接透传，杜绝 1000Hz 鼠标跨进程 WM_NCHITTEST 与精灵锁争用。
+            if (options_.mode == HostMode::mascot)
+                ex_style |= WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
+            else
+                ex_style |= WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY;
+        }
         else
-            ex_style |= WS_EX_LAYERED | WS_EX_NOPARENTNOTIFY;
+        {
+            if (options_.mode == HostMode::mascot)
+                ex_style |= WS_EX_TOPMOST | WS_EX_LAYERED;
+            else
+                ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY;
+        }
+    }
+    else if (use_dcomp_vk)
+    {
+        ex_style |= WS_EX_NOREDIRECTIONBITMAP;
     }
 
     hwnd_ = ::CreateWindowExW(ex_style, kRenderWindowClass, L"NekoDesktop", style, output_.x,
@@ -1418,10 +1495,8 @@ void Host::Impl::create_window(const DesktopHostTarget* pre_resolved)
     {
         if (!offscreen_diag)
         {
-            // Required for Windows 11 24H2/26H2+ when reparented under a layered
-            // WS_EX_NOREDIRECTIONBITMAP Progman: allocates a DWM redirection surface
-            // for our Vulkan/OpenGL swapchain.
-            (void)::SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
+            if (!use_dcomp_vk)
+                (void)::SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
 
             if (options_.mode == HostMode::wallpaper)
             {
@@ -1430,8 +1505,11 @@ void Host::Impl::create_window(const DesktopHostTarget* pre_resolved)
             }
             else
             {
-                MARGINS margins{-1, -1, -1, -1};
-                (void)::DwmExtendFrameIntoClientArea(hwnd_, &margins);
+                if (!use_dcomp_vk)
+                {
+                    MARGINS margins{-1, -1, -1, -1};
+                    (void)::DwmExtendFrameIntoClientArea(hwnd_, &margins);
+                }
                 ::ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
             }
         }
@@ -1492,12 +1570,12 @@ void Host::Impl::create_input_shield()
     wc.lpszClassName = kInputShieldClass;
     (void)::RegisterClassExW(&wc);
 
-    // 64x64 顶层超轻量透明拦截块（Alpha=1/255 视觉完全不可见），置于普通应用窗口底部、桌面层上方：
+    // 96x96 顶层超轻量透明拦截块（Alpha=1/255 视觉完全不可见），置于普通应用窗口底部、桌面层上方：
     // 平时隐藏（SW_HIDE）零开销透传给桌面图标与框选；仅当指针位于露出的角色或 UI 控件上时显现，
     // 并仅在光标靠近边缘时低频平移，大幅降低鼠标移动期间 SetWindowPos 触发的 DWM 分层树重算开销。
     const DWORD ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     input_hwnd_ = ::CreateWindowExW(ex_style, kInputShieldClass, L"NekoMoteInputShield", WS_POPUP,
-                                    output_.x, output_.y, 64, 64, nullptr, nullptr, wc.hInstance,
+                                    output_.x, output_.y, 96, 96, nullptr, nullptr, wc.hInstance,
                                     this);
     if (!input_hwnd_)
     {
@@ -1514,8 +1592,8 @@ void Host::Impl::destroy_graphics_and_windows() noexcept
 {
     interactive_button_held_ = false;
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (vk_host_.device)
-        vkDeviceWaitIdle(vk_host_.device);
+    if (vk_presenter_.device())
+        vkDeviceWaitIdle(vk_presenter_.device());
 #endif
     if (wallpaper_)
     {
@@ -1523,8 +1601,7 @@ void Host::Impl::destroy_graphics_and_windows() noexcept
         wallpaper_ = nullptr;
     }
 #if defined(NEKOMOTE_HAS_VULKAN)
-    vk_host_c_destroy(&vk_host_);
-    vk_host_ = VkHostC{};
+    vk_presenter_.destroy();
 #endif
     if (gl_context_)
     {
@@ -1590,8 +1667,9 @@ void Host::Impl::recover_desktop_or_graphics(bool force_full_rebuild) noexcept
     }
 
 #if defined(NEKOMOTE_HAS_VULKAN)
-    // 优先无损替换表面（例如 Explorer 重启或 DWM 表面丢失时无需重载模型与纹理）。
-    if (!force_full_rebuild && options_.backend == Backend::vulkan && vk_host_.device && wallpaper_)
+    // 优先无损重新挂载 DirectComposition 目标窗口（例如 Explorer 重启时无需重载模型与纹理）。
+    if (!force_full_rebuild && options_.backend == Backend::vulkan && vk_presenter_.device() &&
+        wallpaper_)
     {
         try
         {
@@ -1603,14 +1681,7 @@ void Host::Impl::recover_desktop_or_graphics(bool force_full_rebuild) noexcept
             hwnd_ = nullptr;
 
             create_window(pre_resolved);
-            VkWin32SurfaceCreateInfoKHR info{};
-            info.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
-            info.hinstance = ::GetModuleHandleW(nullptr);
-            info.hwnd = hwnd_;
-            VkSurfaceKHR new_surface = VK_NULL_HANDLE;
-            if (vkCreateWin32SurfaceKHR(vk_host_.instance, &info, nullptr, &new_surface) ==
-                    VK_SUCCESS &&
-                vk_host_c_replace_surface(&vk_host_, new_surface) == 0)
+            if (vk_presenter_.replace_window(hwnd_))
             {
                 if (width_ > 0 && height_ > 0)
                     (void)nekomote_wallpaper_set_output_size(wallpaper_, width_, height_);
@@ -1618,14 +1689,15 @@ void Host::Impl::recover_desktop_or_graphics(bool force_full_rebuild) noexcept
                 idle_wait_ = false;
                 occlusion_dirty_ = true;
                 last_frame_ = next_frame_ = Clock::now();
-                std::fputs("[win32] recovered desktop window and Vulkan surface seamlessly\n",
-                           stderr);
+                std::fputs(
+                    "[win32] recovered desktop window and DirectComposition visual seamlessly\n",
+                    stderr);
                 return;
             }
         }
         catch (const std::exception& err)
         {
-            std::fprintf(stderr, "[win32] surface-only recovery failed (%s); rebuilding device\n",
+            std::fprintf(stderr, "[win32] window-only recovery failed (%s); rebuilding device\n",
                          err.what());
         }
     }
@@ -1719,30 +1791,8 @@ void Host::Impl::initialize_gl()
 #if defined(NEKOMOTE_HAS_VULKAN)
 void Host::Impl::initialize_vulkan()
 {
-    std::memset(&vk_host_, 0, sizeof(vk_host_));
-    vk_host_.prefer_transparent_alpha = (options_.mode == HostMode::mascot) ? 1 : 0;
-
-    const char* extensions[] = {
-        VK_KHR_SURFACE_EXTENSION_NAME,
-        VK_KHR_WIN32_SURFACE_EXTENSION_NAME,
-    };
-    if (vk_host_c_create_instance(&vk_host_, extensions, 2) != 0)
-        throw std::runtime_error("cannot create Vulkan instance");
-
-    VkWin32SurfaceCreateInfoKHR info{};
-    info.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
-    info.hinstance = ::GetModuleHandleW(nullptr);
-    info.hwnd = hwnd_;
-    VkSurfaceKHR surface = VK_NULL_HANDLE;
-    const VkResult res = vkCreateWin32SurfaceKHR(vk_host_.instance, &info, nullptr, &surface);
-    if (res != VK_SUCCESS)
-        throw std::runtime_error("cannot create Vulkan Win32 surface: " +
-                                 std::to_string(static_cast<int>(res)));
-
-    if (vk_host_c_select_device(&vk_host_, surface,
-                                options_.gpu.empty() ? nullptr : options_.gpu.c_str()) != 0 ||
-        vk_host_c_create_device(&vk_host_) != 0)
-        throw std::runtime_error("cannot initialize Vulkan Win32 device");
+    const HWND present_hwnd = options_.capture.empty() ? hwnd_ : nullptr;
+    vk_presenter_.init(present_hwnd, options_.gpu, options_.mode == HostMode::mascot);
 }
 #endif
 
@@ -1753,11 +1803,11 @@ void Host::Impl::initialize_wallpaper()
 #if defined(NEKOMOTE_HAS_VULKAN)
         initialize_vulkan();
         nekomote_vk_device_context ctx{};
-        ctx.instance = vk_host_.instance;
-        ctx.physical_device = vk_host_.physical_device;
-        ctx.device = vk_host_.device;
-        ctx.graphics_queue = vk_host_.graphics_queue;
-        ctx.graphics_queue_family = vk_host_.graphics_family;
+        ctx.instance = vk_presenter_.instance();
+        ctx.physical_device = vk_presenter_.physical_device();
+        ctx.device = vk_presenter_.device();
+        ctx.graphics_queue = vk_presenter_.graphics_queue();
+        ctx.graphics_queue_family = vk_presenter_.graphics_family();
         ctx.color_format = static_cast<int32_t>(VK_FORMAT_R8G8B8A8_UNORM);
         wallpaper_ = nekomote_wallpaper_create_vk(ctx);
 #else
@@ -1866,8 +1916,8 @@ void Host::Impl::switch_output(const std::string& output_name)
         return;
 
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan && vk_host_.device)
-        (void)vk_host_c_wait_ready(&vk_host_);
+    if (options_.backend == Backend::vulkan && vk_presenter_.device())
+        (void)vk_presenter_.wait_ready();
 #endif
     options_.output = it->name;
     output_ = *it;
@@ -2163,8 +2213,8 @@ void Host::Impl::execute_tray_command(UINT cmd)
     if (!wallpaper_)
         return;
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan && vk_host_.device)
-        (void)vk_host_c_wait_ready(&vk_host_);
+    if (options_.backend == Backend::vulkan && vk_presenter_.device())
+        (void)vk_presenter_.wait_ready();
 #endif
     if (cmd == kCmdTogglePanel)
     {
@@ -2296,13 +2346,19 @@ void Host::Impl::update_input_shield(POINT pt)
                                     pt.y >= output_.y && pt.y < output_.y + height_;
         if (!external_drag_in_progress && inside_monitor)
         {
-            HWND under_cursor = ::WindowFromPoint(pt);
-            if (is_desktop_surface_window(under_cursor, hwnd_, input_hwnd_))
+            // 先执行纯进程内 O(1) 包围盒 + 网格三角形命中检测（空白桌面区域零系统调用直接返回）；
+            // 仅当确实位于角色或 UI 控件上时才遍历顶层窗口几何矩形判断遮挡，彻底规避 WindowFromPoint 跨进程 WM_NCHITTEST。
+            const double lx = static_cast<double>(pt.x - output_.x);
+            const double ly = static_cast<double>(pt.y - output_.y);
+            if (nekomote_wallpaper_hit_test(wallpaper_, lx, ly) != NEKOMOTE_HIT_NONE)
             {
-                const double lx = static_cast<double>(pt.x - output_.x);
-                const double ly = static_cast<double>(pt.y - output_.y);
-                want_visible =
-                    (nekomote_wallpaper_hit_test(wallpaper_, lx, ly) != NEKOMOTE_HIT_NONE);
+                HWND desktop_anchor = desktop_target_.def_view
+                                          ? ::GetAncestor(desktop_target_.def_view, GA_ROOT)
+                                          : nullptr;
+                if (!desktop_anchor)
+                    desktop_anchor = desktop_target_.progman;
+                want_visible = !is_point_covered_above_desktop(
+                    pt, desktop_anchor, desktop_target_.progman, hwnd_, input_hwnd_, control_hwnd_);
             }
         }
     }
@@ -2317,9 +2373,9 @@ void Host::Impl::update_input_shield(POINT pt)
         return;
     }
 
-    constexpr int kShieldSize = 64;
+    constexpr int kShieldSize = 96;
     constexpr int kShieldHalf = kShieldSize / 2;
-    constexpr int kShieldMargin = 12;
+    constexpr int kShieldMargin = 16;
 
     if (!input_shield_visible_)
     {
@@ -2487,8 +2543,8 @@ void Host::Impl::update_output_topology()
         if (wallpaper_ && width_ > 0 && height_ > 0)
         {
 #if defined(NEKOMOTE_HAS_VULKAN)
-            if (options_.backend == Backend::vulkan && vk_host_.device)
-                (void)vk_host_c_wait_ready(&vk_host_);
+            if (options_.backend == Backend::vulkan && vk_presenter_.device())
+                (void)vk_presenter_.wait_ready();
 #endif
             check(nekomote_wallpaper_set_output_size(wallpaper_, width_, height_),
                   "resize Win32 output");
@@ -2553,11 +2609,8 @@ void Host::Impl::refresh_availability()
         return;
 
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan && vk_host_.device)
-    {
-        (void)vk_host_c_wait_ready(&vk_host_);
-        vk_host_c_set_memory_priority(&vk_host_, unavailable ? 0.1f : 0.75f);
-    }
+    if (options_.backend == Backend::vulkan && vk_presenter_.device())
+        (void)vk_presenter_.wait_ready();
 #endif
     host_unavailable_ = unavailable;
     set_thread_eco_qos(unavailable);
@@ -2582,7 +2635,7 @@ void Host::Impl::capture()
     {
         std::vector<uint8_t> rgba(static_cast<std::size_t>(width_) *
                                   static_cast<std::size_t>(height_) * 4);
-        if (vk_host_c_capture(&vk_host_, width_, height_, rgba.data()) != 0)
+        if (!vk_presenter_.capture(width_, height_, rgba.data()))
             throw std::runtime_error("diagnostic Vulkan framebuffer readback failed");
         for (int y = 0; y < height_; ++y)
             for (int x = 0; x < width_; ++x)
@@ -2663,8 +2716,8 @@ void Host::Impl::render()
 
     // 仅在真正到达下一帧渲染时刻才回收上一帧 GPU 围栏，使上一帧 GPU 渲染与跨显卡拷贝可在帧间隔内与 CPU 异步并行。
 #if defined(NEKOMOTE_HAS_VULKAN)
-    if (options_.backend == Backend::vulkan && vk_host_.device &&
-        vk_host_c_wait_ready(&vk_host_) != 0)
+    if (options_.backend == Backend::vulkan && vk_presenter_.device() &&
+        !vk_presenter_.wait_ready())
     {
         if (live_mode)
         {
@@ -2702,8 +2755,7 @@ void Host::Impl::render()
     if (options_.backend == Backend::vulkan)
     {
         nekomote_vk_target target{};
-        if (vk_host_c_begin_frame(&vk_host_, width_, height_, options_.capture.empty() ? 1 : 0,
-                                  &target) != 0)
+        if (!vk_presenter_.begin_frame(width_, height_, options_.capture.empty(), &target))
         {
             if (live_mode)
             {
@@ -2726,7 +2778,7 @@ void Host::Impl::render()
 #if defined(NEKOMOTE_HAS_VULKAN)
     if (options_.backend == Backend::vulkan)
     {
-        if (vk_host_c_present(&vk_host_) < 0)
+        if (vk_presenter_.present() < 0)
         {
             if (live_mode)
             {
@@ -2843,7 +2895,10 @@ void Host::Impl::run()
         if (!closed_ && options_.frames == 0)
             poll_ui_hardware_requests();
 
-        if (closed_ || ::PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE))
+        // 排除高频 QS_MOUSEMOVE 提前唤醒帧等待：点击/滚轮 (QS_MOUSEBUTTON)、键盘与投递消息依然零延迟唤醒，
+        // 而鼠标划过 96x96 拦截块时的千赫兹 WM_MOUSEMOVE 则安静排入队列直至下一帧定时器到期时一次性排空。
+        constexpr DWORD kFrameWaitWakeMask = QS_ALLINPUT & ~static_cast<DWORD>(QS_MOUSEMOVE);
+        if (closed_ || HIWORD(::GetQueueStatus(kFrameWaitWakeMask)) != 0)
             continue;
 
         if (!host_unavailable_ && frame_timer_)
@@ -2862,7 +2917,7 @@ void Host::Impl::run()
                 due.QuadPart = -(clamped_ns / 100);
                 if (::SetWaitableTimer(frame_timer_, &due, 0, nullptr, nullptr, FALSE))
                 {
-                    (void)::MsgWaitForMultipleObjectsEx(1, &frame_timer_, 250u, QS_ALLINPUT,
+                    (void)::MsgWaitForMultipleObjectsEx(1, &frame_timer_, 250u, kFrameWaitWakeMask,
                                                         MWMO_INPUTAVAILABLE);
                     continue;
                 }
@@ -2876,7 +2931,10 @@ void Host::Impl::run()
                                   ? static_cast<DWORD>(std::clamp<std::int64_t>(wait_ms, 0, 250))
                                   : 500u;
         if (timeout > 0)
-            (void)::MsgWaitForMultipleObjectsEx(0, nullptr, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        {
+            (void)::MsgWaitForMultipleObjectsEx(0, nullptr, timeout, kFrameWaitWakeMask,
+                                                MWMO_INPUTAVAILABLE);
+        }
     }
 }
 

@@ -4,6 +4,7 @@ add_executable(nekomote_win32 WIN32
     main.cpp
     host.cpp
     options.cpp
+    dcomp_vk_presenter.cpp
     nekomote_win32.rc)
 
 set_target_properties(nekomote_win32 PROPERTIES
@@ -35,7 +36,9 @@ if(NEKOMOTE_BUILD_VULKAN)
         NEKOMOTE_HAS_VULKAN
         VK_USE_PLATFORM_WIN32_KHR)
     target_link_libraries(nekomote_win32 PRIVATE
-        nekomote::host_vulkan
+        d3d11
+        dxgi
+        dcomp
         Vulkan::Vulkan)
 endif()
 

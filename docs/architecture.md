@@ -10,8 +10,7 @@
 
 ```mermaid
 flowchart TD
-    Win32Host["adapters/win32 (Windows 11 原生壁纸/桌宠宿主)"]
-    HostVK["src/host_vulkan (Win32 Surface / IMMEDIATE 四缓冲交换链)"]
+    Win32Host["adapters/win32 (Windows 11 原生壁纸宿主 + DCompVkPresenter)"]
     HostGPU["src/host_gpu (SetupAPI & WDDM LUID 显卡枚举)"]
     HostSession["src/host_session (WTS 锁屏 / 休眠 / 息屏监听)"]
     ABI["src/abi (C ABI 封装 WallpaperInstance)"]
@@ -25,7 +24,6 @@ flowchart TD
     Model["src/model (基础场景与网格数据结构)"]
 
     Win32Host --> ABI
-    Win32Host --> HostVK
     Win32Host --> HostGPU
     Win32Host --> HostSession
 
@@ -48,19 +46,19 @@ flowchart TD
 
 ## 2. Windows 11 桌面层融合与交互架构
 
-### 2.1 双代桌面窗口挂载（Win11 24H2+ `Progman` & 传统 `WorkerW`）
+### 2.1 双代桌面窗口挂载与 DirectComposition 零重定向合成
 
 `adapters/win32/host.cpp` 中的 `try_resolve_desktop_target()` 自动探测当前系统的桌面窗口树结构：
 1. 向 `Progman` 发送 `0x052C`（带 `SMTO_NORMAL | SMTO_ABORTIFHUNG` 超时保护）触发桌面静态壁纸层拆分。
-2. **Windows 11 24H2 / 26H2+ 分层桌面**：`Progman` 带有 `WS_EX_NOREDIRECTIONBITMAP`，且同时直接持有子窗口 `SHELLDLL_DefView`（桌面图标层）与 `WorkerW`（静态壁纸层）。渲染窗口 `hwnd_` 开启 `WS_EX_LAYERED`（调用 `SetLayeredWindowAttributes` 分配独立 DWM 重定向表面供 Vulkan 交换链呈现），作为 `Progman` 子窗口精确插入在 **`SHELLDLL_DefView` 紧后方、`WorkerW` 前方**。
+2. **Windows 11 24H2 / 26H2+ 分层桌面**：`Progman` 带有 `WS_EX_NOREDIRECTIONBITMAP`，且同时直接持有子窗口 `SHELLDLL_DefView`（桌面图标层）与 `WorkerW`（静态壁纸层）。Vulkan 后端下渲染窗口 `hwnd_` 配置为 **`WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY`**（不启用传统 `WS_EX_LAYERED` / `SetLayeredWindowAttributes` GDI 精灵重定向，避免 1000Hz 鼠标硬件光标锁争用与跨进程 `WM_NCHITTEST`），直接通过 `IDCompositionDevice::CreateTargetForHwnd` 挂载硬件翻转交换链，精确插入在 **`SHELLDLL_DefView` 紧后方、`WorkerW` 前方**。
 3. **传统桌面回退（Win10 / Win11 23H2）**：将 `hwnd_` 挂载至顶层 `WorkerW` 兄弟窗口之下。
 
-### 2.2 `64×64` 动态透明输入拦截层（零框选冲突 & 低频平移）
+### 2.2 `96×96` 动态透明输入拦截层（零框选冲突 & 零跨进程 `WM_NCHITTEST`）
 
-为解决桌面壁纸领域常见的“拖拽角色时桌面出现蓝色框选框、连带拖走重合位置的桌面图标”难题，宿主额外创建了一个 `64×64` 像素、`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`（`Alpha = 1/255`，肉眼完全透明）的顶层轻量窗口 `input_hwnd_`：
+为解决桌面壁纸领域常见的“拖拽角色时桌面出现蓝色框选框、连带拖走重合位置的桌面图标”难题，宿主额外创建了一个 `96×96` 像素、`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`（`Alpha = 1/255`，肉眼完全透明）的顶层轻量窗口 `input_hwnd_`：
 
-- **空白桌面区域**：`input_hwnd_` 处于 `SW_HIDE` 隐藏状态，鼠标事件 100% 原生直达 `SysListView32`（框选桌面、拖拽图标零开销、零延迟）。
-- **悬停角色或控制面板**：当光标下方的顶层窗口确认为桌面层，且 `nekomote_wallpaper_hit_test`（带帧级包围盒 `O(1)` 预筛的三角形精确命中检测）返回命中角色或面板时，`input_hwnd_` 仅在由隐藏转为显现瞬间设置一次 Z 序锚定于普通应用窗口底部、桌面层上方（规避 Windows 11 跨 `ZBID_DEFAULT` / `ZBID_DESKTOP` 频段恒不邻接导致的每帧重排），随后仅在光标靠近拦截块边缘 `12px` 时低频平移（`SWP_NOZORDER | SWP_NOREDRAW`），独占接收左键点击、长按拖拽与滚轮缩放。
+- **空白桌面区域**：先执行纯进程内 `O(1)` 包围盒与网格三角形命中检测（`nekomote_wallpaper_hit_test`），未命中时**零系统调用**直接返回，`input_hwnd_` 处于 `SW_HIDE` 隐藏状态，鼠标事件 100% 原生直达 `SysListView32`。
+- **悬停角色或控制面板**：仅在命中角色或面板时，通过纯内存顶层窗口矩形与 `DWMWA_CLOAKED` 遍历确认未被应用窗口遮盖（彻底规避 `WindowFromPoint` 跨进程同步 `WM_NCHITTEST` 阻塞），仅在隐藏转显现瞬间锚定一次 Z 序，随后仅在光标靠近拦截块边缘 `16px` 时低频平移（`SWP_NOZORDER | SWP_NOREDRAW`）；帧等待屏蔽 `QS_MOUSEMOVE` 提前唤醒，消除鼠标划过拦截块时的千赫兹唤醒风暴。
 - **外部框选保护**：若左键最初是在空白桌面按下的（用户正在框选桌面），即使框选途中滑过角色身体，`input_hwnd_` 也保持隐藏绝不中途抢夺焦点。
 
 ### 2.3 零内核唤醒风暴的全局目光跟随
@@ -93,7 +91,7 @@ sequenceDiagram
 1. **独立后台托盘通信线程（`TrayIconWorker`）**：`Shell_NotifyIconW` 内部会向 `Shell_TrayWnd` 发送带 `SMTO_BLOCK` 的同步消息；将其移至不拥有任何窗口的独立后台线程后，主 UI 线程永不等待 `explorer.exe`。
 2. **输入队列与父通知隔离**：`SetParent` 后立即调用 `AttachThreadInput(self_tid, parent_tid, FALSE)` 解绑内核隐式耦合的输入队列，并为 `hwnd_` 设置 `WS_EX_NOPARENTNOTIFY`、`SWP_NOSENDCHANGING` 及 `WM_NCHITTEST -> HTTRANSPARENT`。
 3. **切换角色主线程去阻塞**：旧角色 `WASAPI` 音频线程停流销毁移交 `std::async` 后台回收；新角色全部纹理合并为单次 Vulkan 围栏提交；配置原子替换移除同步硬件磁盘缓存刷写。
-4. **`explorer.exe` 重启无损表面自愈**：监听 `TaskbarCreated` 与桌面窗口存活状态。当 `explorer.exe` 重启时，保留已加载的 Vulkan 设备与角色实例不销毁，每 `500 ms` 无阻塞探测直至新 `Progman` 下的 **`SHELLDLL_DefView` 创建完毕**后再重建窗口并调用 `vk_host_c_replace_surface` 无损替换交换链表面；同时每秒校验一次 `Progman` 子窗口 Z 序，防止系统切换主题时 `WorkerW` 上浮遮挡动态壁纸。
+4. **`explorer.exe` 重启无损视觉树自愈**：监听 `TaskbarCreated` 与桌面窗口存活状态。当 `explorer.exe` 重启时，保留已加载的 Vulkan 设备、D3D11 翻转交换链与角色实例不销毁，每 `500 ms` 无阻塞探测直至新 `Progman` 下的 **`SHELLDLL_DefView` 创建完毕**后再重建窗口并调用 `DCompVkPresenter::replace_window` 毫秒级重新绑定 DirectComposition 视觉根；同时每秒校验一次 `Progman` 子窗口 Z 序，防止系统切换主题时 `WorkerW` 上浮遮挡动态壁纸。
 
 ---
 
@@ -105,8 +103,8 @@ sequenceDiagram
 - **Synchronization2**：统一使用 `VkImageMemoryBarrier2`、`VkMemoryBarrier2` 与 `vkQueueSubmit2` 管理跨通道读写依赖。
 - **包围盒精确裁剪**：在 CPU 准备阶段通过连续顶点区间（`VertexSpan`）快速计算角色与 UI 脏区域包围盒，缩小 `renderArea` 与 `scissor`，大幅降低 2K/4K 高分屏下的透明像素填充带宽。
 
-### 4.2 混合显卡跨卡呈现优化、全屏遮挡自动暂停与实时音频压缩
-- **Optimus 混合显卡 `IMMEDIATE` 四缓冲呈现**：在笔记本双显卡混合输出（如 NVIDIA 独显渲染并经 PCIe 跨卡输出至 AMD 核显驱动的高刷主屏 DWM）场景下，优先选用直通 DXGI `SyncInterval = 0` 的 `VK_PRESENT_MODE_IMMEDIATE_KHR` 并分配 4 张交换链图像，配合固定常驻设备本地显存（不启用 `VK_EXT_pageable_device_local_memory` 逐帧驻留校验），彻底规避驱动软件模拟 `MAILBOX` 在高刷屏移动鼠标时退化锁半刷新率（~30 FPS）及内核 DPC 飙升。
+### 4.2 Vulkan 1.4 -> DirectComposition 零重定向跨卡呈现、全屏遮挡暂停与实时音频保护
+- **DirectComposition `FLIP_DISCARD` 硬件跨卡呈现（`DCompVkPresenter`）**：在混合显卡笔记本（如 NVIDIA Optimus 独显渲染、AMD 核显驱动高刷主屏 DWM）场景下，摒弃传统 `VK_KHR_win32_surface` 与 `WS_EX_LAYERED`（`SetLayeredWindowAttributes` GDI 重定向表面），改由 `VK_KHR_external_memory_win32`（3 组共享 NT 纹理槽位）+ `VK_KHR_external_semaphore_win32`（共享 D3D11 硬件时间轴围栏）将 Vulkan 1.4 渲染画面零 CPU 等待移交同卡 D3D11.4 `CreateSwapChainForComposition`（`DXGI_SWAP_EFFECT_FLIP_DISCARD | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`，4 缓冲）与 `DirectComposition`，直接激活 Windows 11 WDDM 3.2 硬件跨适配器扫描输出（CASO），彻底消除滑动鼠标时的跨卡合成卡顿。
 - **智能遮挡暂停**：结合低频系统级 `SetWinEventHook`（仅监听焦点切换、拖拽结束与最小化起止 `EVENT_SYSTEM_MINIMIZESTART`）+ `300 ms` 轻量轮询、`DWMWA_CLOAKED`（排除虚拟桌面或后台 UWP 挂起窗口）与 `SHQueryUserNotificationState`（识别独占全屏 D3D/Vulkan 游戏），并白名单排除任务栏托盘菜单与系统飞出层。一旦目标屏幕被完全遮挡：
   1. 立即暂停动画推进、GPU 渲染与 `WASAPI` 音频流（CPU / GPU 占用归零）；
   2. 开启主线程 Windows 11 `EcoQoS`（`ThreadPowerThrottling`）能效模式；当遮挡窗口最小化或切回桌面瞬间零防抖立即恢复。
