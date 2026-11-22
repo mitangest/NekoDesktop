@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -30,9 +31,11 @@ namespace
 {
 
 constexpr std::uint64_t kGpuWaitNs = 5'000'000'000ULL;
-constexpr std::size_t kSharedSlotCount = 4;
-constexpr std::size_t kSwapBufferCount = 3;
-constexpr std::size_t kDirtyHistoryCount = kSwapBufferCount - 1;
+constexpr std::size_t kBgSlotCount = 2;
+constexpr std::size_t kCharSlotCount = 4;
+constexpr std::size_t kUiSlotCount = 2;
+constexpr std::size_t kCharSwapBufferCount = 3;
+constexpr std::size_t kDirtyHistoryCount = kCharSwapBufferCount - 1;
 
 template <typename T>
 void safe_release(T*& ptr) noexcept
@@ -47,6 +50,16 @@ void safe_release(T*& ptr) noexcept
 bool rect_nonempty(const RECT& r) noexcept
 {
     return r.right > r.left && r.bottom > r.top;
+}
+
+bool rect_contains_win(const RECT& outer, const RECT& inner) noexcept
+{
+    if (!rect_nonempty(inner))
+        return true;
+    if (!rect_nonempty(outer))
+        return false;
+    return inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right &&
+           inner.bottom <= outer.bottom;
 }
 
 RECT clamp_win_rect(nekomote_vk_rect r, int max_w, int max_h) noexcept
@@ -115,8 +128,6 @@ bool read_luid_pci(const LUID& luid, char out[32]) noexcept
     PfnD3dkmtQueryAdapterInfo query_fn = nullptr;
     PfnD3dkmtCloseAdapter close_fn = nullptr;
     FARPROC raw_open = ::GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
-    if (!raw_open)
-        raw_open = ::GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid");
     FARPROC raw_query = ::GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
     FARPROC raw_close = ::GetProcAddress(gdi, "D3DKMTCloseAdapter");
     if (!raw_open || !raw_query || !raw_close)
@@ -296,6 +307,7 @@ struct DCompVkPresenter::Impl
         VkDeviceMemory vk_memory = VK_NULL_HANDLE;
         int width = 0;
         int height = 0;
+        RECT stale_rect{};
         std::uint64_t d3d_done_value = 0;
         bool busy_in_present = false;
     };
@@ -303,21 +315,25 @@ struct DCompVkPresenter::Impl
     struct PresentJob
     {
         bool valid = false;
+        bool is_legacy = false;
         std::uint64_t vk_done_val = 0;
 
         bool has_bg = false;
         bool bg_transparent_empty = false;
+        int bg_slot_idx = -1;
 
         bool has_char = false;
         bool char_visible = false;
-        int char_slot = -1;
-        RECT char_surface_rect{};
-        RECT char_dirty_rect{};
+        int char_slot_idx = -1;
+        RECT char_copy_union{};
+        RECT char_dirty_union{};
         std::size_t char_dirty_rect_count = 0;
         std::array<RECT, NEKOMOTE_VK_MAX_DIRTY_RECTS> char_dirty_rects{};
 
         bool has_ui = false;
         bool ui_visible = false;
+        bool ui_interacting = false;
+        int ui_slot_idx = -1;
         RECT ui_dirty_rect{};
         RECT ui_live_bounds{};
     };
@@ -347,6 +363,7 @@ struct DCompVkPresenter::Impl
     VkDeviceMemory bg_cache_memory = VK_NULL_HANDLE;
     VkImageLayout bg_cache_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool bg_cache_valid = false;
+    RECT output_dirty_by_ui_rc{};
     int output_w = 0;
     int output_h = 0;
 
@@ -378,43 +395,58 @@ struct DCompVkPresenter::Impl
     int bg_surf_h = 0;
     bool bg_visual_attached = false;
 
-    IDCompositionVirtualSurface* ui_surface = nullptr;
-    int ui_surf_w = 0;
-    int ui_surf_h = 0;
-    bool ui_visual_attached = false;
-    bool ui_clip_valid = false;
-    RECT applied_ui_clip{};
-
     IDXGISwapChain1* char_swapchain = nullptr;
+    IDXGISwapChain1* retired_char_swapchain = nullptr;
     int char_swap_w = 0;
     int char_swap_h = 0;
-    int applied_char_x = 0;
-    int applied_char_y = 0;
+    int char_swap_left = 0;
+    int char_swap_top = 0;
+    bool char_swap_opaque = false;
     bool char_visual_attached = false;
     std::size_t char_warmup_frames = 0;
     std::array<RECT, kDirtyHistoryCount> char_recent_dirty{};
     std::size_t char_recent_head = 0;
 
-    SharedSlot bg_slot{};
-    SharedSlot ui_slot{};
-    std::array<SharedSlot, kSharedSlotCount> char_slots{};
+    IDCompositionVirtualSurface* ui_surface = nullptr;
+    int ui_surf_w = 0;
+    int ui_surf_h = 0;
+    bool ui_visual_attached = false;
+    RECT applied_ui_clip{};
+    RECT trimmed_ui_rect{};
+    bool ui_clip_valid = false;
+    bool ui_trim_valid = false;
+
+    IDXGISwapChain1* legacy_swapchain = nullptr;
+    int legacy_w = 0;
+    int legacy_h = 0;
+    bool legacy_visual_attached = false;
+
+    std::array<SharedSlot, kBgSlotCount> bg_slots{};
+    std::size_t next_bg_slot = 0;
+    std::array<SharedSlot, kCharSlotCount> char_slots{};
     std::size_t next_char_slot = 0;
+    std::array<SharedSlot, kUiSlotCount> ui_slots{};
+    std::size_t next_ui_slot = 0;
+    SharedSlot legacy_slot{};
+
     std::uint64_t vk_timeline_value = 0;
     std::uint64_t d3d_timeline_value = 0;
 
-    // 当前帧录制上下文
     bool pending = false;
     bool recording = false;
     bool legacy_present_frame = false;
     bool layered_recording = false;
+    std::size_t frame_bg_slot_idx = 0;
+    std::size_t frame_char_slot_idx = 0;
+    std::size_t frame_ui_slot_idx = 0;
     bool frame_used_bg_slot = false;
     bool frame_used_char_slot = false;
     bool frame_used_ui_slot = false;
-    std::size_t frame_char_slot_idx = 0;
+    RECT frame_char_modified_rc{};
 
-    // 独立异步 D3D11/DirectComposition 呈现工作线程
     std::mutex present_mutex_;
     std::condition_variable present_cv_;
+    std::condition_variable present_dequeued_cv_;
     std::condition_variable present_idle_cv_;
     std::thread present_worker_;
     PresentJob queued_job_{};
@@ -442,12 +474,23 @@ struct DCompVkPresenter::Impl
     {
         if (!queued_job_.valid)
             return;
-        if (queued_job_.has_bg && !queued_job_.bg_transparent_empty)
-            bg_slot.busy_in_present = false;
-        if (queued_job_.has_char && queued_job_.char_visible && queued_job_.char_slot >= 0)
-            char_slots[static_cast<std::size_t>(queued_job_.char_slot)].busy_in_present = false;
-        if (queued_job_.has_ui && queued_job_.ui_visible)
-            ui_slot.busy_in_present = false;
+        if (queued_job_.is_legacy)
+            legacy_slot.busy_in_present = false;
+        if (queued_job_.bg_slot_idx >= 0 &&
+            static_cast<std::size_t>(queued_job_.bg_slot_idx) < kBgSlotCount)
+        {
+            bg_slots[static_cast<std::size_t>(queued_job_.bg_slot_idx)].busy_in_present = false;
+        }
+        if (queued_job_.char_slot_idx >= 0 &&
+            static_cast<std::size_t>(queued_job_.char_slot_idx) < kCharSlotCount)
+        {
+            char_slots[static_cast<std::size_t>(queued_job_.char_slot_idx)].busy_in_present = false;
+        }
+        if (queued_job_.ui_slot_idx >= 0 &&
+            static_cast<std::size_t>(queued_job_.ui_slot_idx) < kUiSlotCount)
+        {
+            ui_slots[static_cast<std::size_t>(queued_job_.ui_slot_idx)].busy_in_present = false;
+        }
         queued_job_ = PresentJob{};
     }
 
@@ -524,6 +567,8 @@ struct DCompVkPresenter::Impl
             {
                 ui_surf_w = w;
                 ui_surf_h = h;
+                ui_clip_valid = false;
+                ui_trim_valid = false;
                 return true;
             }
             if (ui_visual)
@@ -538,6 +583,8 @@ struct DCompVkPresenter::Impl
             return false;
         ui_surf_w = w;
         ui_surf_h = h;
+        ui_clip_valid = false;
+        ui_trim_valid = false;
         return true;
     }
 
@@ -553,6 +600,7 @@ struct DCompVkPresenter::Impl
                 if (present_stopping)
                 {
                     present_busy = false;
+                    present_dequeued_cv_.notify_all();
                     present_idle_cv_.notify_all();
                     break;
                 }
@@ -560,6 +608,7 @@ struct DCompVkPresenter::Impl
                 queued_job_ = PresentJob{};
                 present_busy = true;
             }
+            present_dequeued_cv_.notify_all();
 
             int frame_rc = 0;
             bool need_dcomp_commit = false;
@@ -574,324 +623,429 @@ struct DCompVkPresenter::Impl
                 }
             }
 
-            // 1. 静态/渐变背景表面更新（稳态下 0 FPS，不进入此分支）。
-            if (frame_rc == 0 && job.has_bg && bg_visual)
+            if (frame_rc == 0 && job.is_legacy)
             {
-                if (job.bg_transparent_empty)
+                if (legacy_swapchain && legacy_slot.d3d_tex)
                 {
-                    if (bg_visual_attached)
-                    {
-                        (void)bg_visual->SetContent(nullptr);
-                        bg_visual_attached = false;
-                        need_dcomp_commit = true;
-                    }
-                }
-                else if (bg_slot.d3d_tex && bg_slot.width > 0 && bg_slot.height > 0)
-                {
-                    if (!ensure_bg_surface_on_worker(bg_slot.width, bg_slot.height))
-                    {
-                        frame_rc = 1;
-                    }
-                    else
-                    {
-                        ID3D11Texture2D* surf_tex = nullptr;
-                        POINT surf_off{};
-                        const HRESULT hr = bg_surface->BeginDraw(
-                            nullptr, __uuidof(ID3D11Texture2D),
-                            reinterpret_cast<void**>(&surf_tex), &surf_off);
-                        if (is_device_lost_hr(hr))
-                        {
-                            frame_rc = -1;
-                        }
-                        else if (FAILED(hr) || !surf_tex)
-                        {
-                            frame_rc = 1;
-                        }
-                        else
-                        {
-                            const D3D11_BOX box{0U,
-                                                0U,
-                                                0U,
-                                                static_cast<UINT>(bg_slot.width),
-                                                static_cast<UINT>(bg_slot.height),
-                                                1U};
-                            d3d_ctx->CopySubresourceRegion(
-                                surf_tex, 0U, static_cast<UINT>(surf_off.x),
-                                static_cast<UINT>(surf_off.y), 0U, bg_slot.d3d_tex, 0U, &box);
-                            surf_tex->Release();
-                            const HRESULT end_hr = bg_surface->EndDraw();
-                            touched_d3d_shared = true;
-                            if (is_device_lost_hr(end_hr))
-                                frame_rc = -1;
-                            else if (FAILED(end_hr))
-                                frame_rc = 1;
-                            else if (!bg_visual_attached)
-                            {
-                                (void)bg_visual->SetContent(bg_surface);
-                                bg_visual_attached = true;
-                            }
-                            need_dcomp_commit = true;
-                        }
-                    }
-                }
-            }
-
-            // 2. 紧凑角色层 FLIP_SEQUENTIAL + Present1 增量运动脏区呈现。
-            if (frame_rc == 0 && job.has_char && char_visual)
-            {
-                if (!job.char_visible)
-                {
-                    if (char_visual_attached)
-                    {
-                        (void)char_visual->SetContent(nullptr);
-                        char_visual_attached = false;
-                        need_dcomp_commit = true;
-                    }
-                }
-                else if (char_swapchain && job.char_slot >= 0 &&
-                         static_cast<std::size_t>(job.char_slot) < kSharedSlotCount)
-                {
-                    SharedSlot& slot = char_slots[static_cast<std::size_t>(job.char_slot)];
-                    if (job.char_surface_rect.left != applied_char_x ||
-                        job.char_surface_rect.top != applied_char_y)
-                    {
-                        applied_char_x = static_cast<int>(job.char_surface_rect.left);
-                        applied_char_y = static_cast<int>(job.char_surface_rect.top);
-                        (void)char_visual->SetOffsetX(static_cast<float>(applied_char_x));
-                        (void)char_visual->SetOffsetY(static_cast<float>(applied_char_y));
-                        char_warmup_frames = 0;
-                        need_dcomp_commit = true;
-                    }
-                    if (!char_visual_attached)
-                    {
-                        (void)char_visual->SetContent(char_swapchain);
-                        char_visual_attached = true;
-                        char_warmup_frames = 0;
-                        need_dcomp_commit = true;
-                    }
-
                     ID3D11Texture2D* backbuf = nullptr;
-                    const HRESULT gb_hr = char_swapchain->GetBuffer(
+                    const HRESULT gb = legacy_swapchain->GetBuffer(
                         0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backbuf));
-                    if (is_device_lost_hr(gb_hr))
+                    if (is_device_lost_hr(gb))
                     {
                         frame_rc = -1;
                     }
-                    else if (FAILED(gb_hr) || !backbuf || !slot.d3d_tex)
+                    else if (SUCCEEDED(gb) && backbuf)
                     {
-                        safe_release(backbuf);
-                        frame_rc = 1;
-                    }
-                    else
-                    {
-                        const RECT full_rc{0, 0, static_cast<LONG>(char_swap_w),
-                                           static_cast<LONG>(char_swap_h)};
-                        std::array<RECT, NEKOMOTE_VK_MAX_DIRTY_RECTS> present_rects{};
-                        std::size_t present_count = 0;
-                        RECT present_union{};
-                        const std::size_t raw_count =
-                            std::min(job.char_dirty_rect_count, present_rects.size());
-                        for (std::size_t ri = 0; ri < raw_count; ++ri)
-                        {
-                            RECT r = job.char_dirty_rects[ri];
-                            r.left = std::clamp<LONG>(r.left, 0, full_rc.right);
-                            r.top = std::clamp<LONG>(r.top, 0, full_rc.bottom);
-                            r.right = std::clamp<LONG>(r.right, 0, full_rc.right);
-                            r.bottom = std::clamp<LONG>(r.bottom, 0, full_rc.bottom);
-                            if (rect_nonempty(r))
-                            {
-                                present_rects[present_count++] = r;
-                                present_union = union_win_rect(present_union, r);
-                            }
-                        }
-                        if (present_count == 0)
-                        {
-                            RECT fallback = job.char_dirty_rect;
-                            fallback.left = std::clamp<LONG>(fallback.left, 0, full_rc.right);
-                            fallback.top = std::clamp<LONG>(fallback.top, 0, full_rc.bottom);
-                            fallback.right = std::clamp<LONG>(fallback.right, 0, full_rc.right);
-                            fallback.bottom = std::clamp<LONG>(fallback.bottom, 0, full_rc.bottom);
-                            if (!rect_nonempty(fallback))
-                                fallback = full_rc;
-                            present_rects[0] = fallback;
-                            present_count = 1;
-                            present_union = fallback;
-                        }
-
-                        const bool warmup = (char_warmup_frames < kSwapBufferCount);
-                        RECT copy_rc = warmup ? full_rc : present_union;
-                        if (!warmup)
-                        {
-                            for (const RECT& hist : char_recent_dirty)
-                                copy_rc = union_win_rect(copy_rc, hist);
-                            copy_rc.left = std::clamp<LONG>(copy_rc.left, 0, full_rc.right);
-                            copy_rc.top = std::clamp<LONG>(copy_rc.top, 0, full_rc.bottom);
-                            copy_rc.right = std::clamp<LONG>(copy_rc.right, 0, full_rc.right);
-                            copy_rc.bottom = std::clamp<LONG>(copy_rc.bottom, 0, full_rc.bottom);
-                        }
-
-                        if (copy_rc.left == 0 && copy_rc.top == 0 &&
-                            copy_rc.right == full_rc.right && copy_rc.bottom == full_rc.bottom)
-                        {
-                            d3d_ctx->CopyResource(backbuf, slot.d3d_tex);
-                        }
-                        else
-                        {
-                            const D3D11_BOX box{static_cast<UINT>(copy_rc.left),
-                                                static_cast<UINT>(copy_rc.top),
-                                                0U,
-                                                static_cast<UINT>(copy_rc.right),
-                                                static_cast<UINT>(copy_rc.bottom),
-                                                1U};
-                            d3d_ctx->CopySubresourceRegion(
-                                backbuf, 0U, static_cast<UINT>(copy_rc.left),
-                                static_cast<UINT>(copy_rc.top), 0U, slot.d3d_tex, 0U, &box);
-                        }
+                        d3d_ctx->CopyResource(backbuf, legacy_slot.d3d_tex);
                         backbuf->Release();
                         touched_d3d_shared = true;
-
-                        char_recent_dirty[char_recent_head] = present_union;
-                        char_recent_head = (char_recent_head + 1U) % kDirtyHistoryCount;
-                        if (char_warmup_frames < kSwapBufferCount)
-                            ++char_warmup_frames;
-
-                        HRESULT phr = S_OK;
-                        const bool is_full_present =
-                            warmup ||
-                            (present_count == 1U && present_rects[0].left == 0 &&
-                             present_rects[0].top == 0 && present_rects[0].right == full_rc.right &&
-                             present_rects[0].bottom == full_rc.bottom);
-                        if (is_full_present)
-                        {
-                            phr = char_swapchain->Present(0, 0);
-                        }
-                        else
-                        {
-                            DXGI_PRESENT_PARAMETERS pp{};
-                            pp.DirtyRectsCount = static_cast<UINT>(present_count);
-                            pp.pDirtyRects = present_rects.data();
-                            phr = char_swapchain->Present1(0, 0, &pp);
-                        }
-
+                        const HRESULT phr = legacy_swapchain->Present(0, 0);
                         if (is_device_lost_hr(phr))
-                        {
-                            std::fprintf(stderr, "[dcomp_vk] DXGI Present device lost: 0x%08lx\n",
-                                         static_cast<unsigned long>(phr));
                             frame_rc = -1;
-                        }
                         else if (FAILED(phr))
-                        {
-                            std::fprintf(stderr,
-                                         "[dcomp_vk] DXGI Present transient warning: 0x%08lx\n",
-                                         static_cast<unsigned long>(phr));
                             frame_rc = 1;
-                        }
                     }
                 }
             }
-
-            // 3. UI 虚拟表面按需增量更新、硬件矩形裁剪（SetClip）与稀疏块裁剪（Trim）。
-            if (frame_rc == 0 && job.has_ui && ui_visual)
+            else if (frame_rc == 0)
             {
-                if (!job.ui_visible)
+                // 1. 静态/渐变背景表面更新（稳态及拖拽角色/窗口期间均为 0 FPS）。
+                if (job.has_bg && bg_visual)
                 {
-                    if (ui_visual_attached)
+                    if (job.bg_transparent_empty)
                     {
-                        (void)ui_visual->SetContent(nullptr);
-                        (void)ui_visual->SetClip(static_cast<IDCompositionClip*>(nullptr));
-                        ui_visual_attached = false;
-                        ui_clip_valid = false;
-                        applied_ui_clip = {};
-                        need_dcomp_commit = true;
-                    }
-                }
-                else if (ui_slot.d3d_tex && ui_slot.width > 0 && ui_slot.height > 0)
-                {
-                    if (!ensure_ui_surface_on_worker(ui_slot.width, ui_slot.height))
-                    {
-                        frame_rc = 1;
-                    }
-                    else
-                    {
-                        RECT ur = job.ui_dirty_rect;
-                        ur.left = std::clamp<LONG>(ur.left, 0, ui_slot.width);
-                        ur.top = std::clamp<LONG>(ur.top, 0, ui_slot.height);
-                        ur.right = std::clamp<LONG>(ur.right, 0, ui_slot.width);
-                        ur.bottom = std::clamp<LONG>(ur.bottom, 0, ui_slot.height);
-                        if (rect_nonempty(ur))
+                        if (bg_visual_attached)
                         {
-                            ID3D11Texture2D* surf_tex = nullptr;
-                            POINT surf_off{};
-                            const HRESULT hr = ui_surface->BeginDraw(
-                                &ur, __uuidof(ID3D11Texture2D),
-                                reinterpret_cast<void**>(&surf_tex), &surf_off);
-                            if (is_device_lost_hr(hr))
-                            {
-                                frame_rc = -1;
-                            }
-                            else if (FAILED(hr) || !surf_tex)
+                            (void)bg_visual->SetContent(nullptr);
+                            bg_visual_attached = false;
+                            need_dcomp_commit = true;
+                        }
+                    }
+                    else if (job.bg_slot_idx >= 0 &&
+                             static_cast<std::size_t>(job.bg_slot_idx) < kBgSlotCount)
+                    {
+                        SharedSlot& bs = bg_slots[static_cast<std::size_t>(job.bg_slot_idx)];
+                        if (bs.d3d_tex && bs.width > 0 && bs.height > 0)
+                        {
+                            if (!ensure_bg_surface_on_worker(bs.width, bs.height))
                             {
                                 frame_rc = 1;
                             }
                             else
                             {
-                                const D3D11_BOX box{static_cast<UINT>(ur.left),
-                                                    static_cast<UINT>(ur.top),
-                                                    0U,
-                                                    static_cast<UINT>(ur.right),
-                                                    static_cast<UINT>(ur.bottom),
-                                                    1U};
-                                d3d_ctx->CopySubresourceRegion(
-                                    surf_tex, 0U, static_cast<UINT>(surf_off.x),
-                                    static_cast<UINT>(surf_off.y), 0U, ui_slot.d3d_tex, 0U, &box);
-                                surf_tex->Release();
-                                const HRESULT end_hr = ui_surface->EndDraw();
-                                touched_d3d_shared = true;
-                                if (is_device_lost_hr(end_hr))
+                                ID3D11Texture2D* surf_tex = nullptr;
+                                POINT surf_off{};
+                                const HRESULT hr = bg_surface->BeginDraw(
+                                    nullptr, __uuidof(ID3D11Texture2D),
+                                    reinterpret_cast<void**>(&surf_tex), &surf_off);
+                                if (is_device_lost_hr(hr))
                                 {
                                     frame_rc = -1;
                                 }
-                                else if (FAILED(end_hr))
+                                else if (FAILED(hr) || !surf_tex)
                                 {
+                                    safe_release(surf_tex);
                                     frame_rc = 1;
                                 }
                                 else
                                 {
-                                    RECT keep = job.ui_live_bounds;
-                                    keep.left = std::clamp<LONG>((keep.left / 32) * 32, 0,
-                                                                 ui_slot.width);
-                                    keep.top = std::clamp<LONG>((keep.top / 32) * 32, 0,
-                                                                ui_slot.height);
-                                    keep.right = std::clamp<LONG>(((keep.right + 31) / 32) * 32, 0,
-                                                                  ui_slot.width);
-                                    keep.bottom = std::clamp<LONG>(((keep.bottom + 31) / 32) * 32,
-                                                                   0, ui_slot.height);
-                                    const bool clip_changed =
-                                        !ui_clip_valid || keep.left != applied_ui_clip.left ||
-                                        keep.top != applied_ui_clip.top ||
-                                        keep.right != applied_ui_clip.right ||
-                                        keep.bottom != applied_ui_clip.bottom;
-                                    if (rect_nonempty(keep) && clip_changed)
+                                    const D3D11_BOX box{0U,
+                                                        0U,
+                                                        0U,
+                                                        static_cast<UINT>(bs.width),
+                                                        static_cast<UINT>(bs.height),
+                                                        1U};
+                                    d3d_ctx->CopySubresourceRegion(
+                                        surf_tex, 0U, static_cast<UINT>(surf_off.x),
+                                        static_cast<UINT>(surf_off.y), 0U, bs.d3d_tex, 0U, &box);
+                                    surf_tex->Release();
+                                    const HRESULT end_hr = bg_surface->EndDraw();
+                                    touched_d3d_shared = true;
+                                    if (is_device_lost_hr(end_hr))
                                     {
-                                        (void)ui_surface->Trim(&keep, 1U);
-                                        const D2D_RECT_F clip_f{static_cast<float>(keep.left),
-                                                                static_cast<float>(keep.top),
-                                                                static_cast<float>(keep.right),
-                                                                static_cast<float>(keep.bottom)};
-                                        (void)ui_visual->SetClip(clip_f);
-                                        applied_ui_clip = keep;
-                                        ui_clip_valid = true;
+                                        frame_rc = -1;
                                     }
-                                    if (!ui_visual_attached)
+                                    else if (FAILED(end_hr))
                                     {
-                                        (void)ui_visual->SetContent(ui_surface);
-                                        ui_visual_attached = true;
+                                        frame_rc = 1;
                                     }
+                                    else if (!bg_visual_attached)
+                                    {
+                                        (void)bg_visual->SetContent(bg_surface);
+                                        bg_visual_attached = true;
+                                        need_dcomp_commit = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. 紧凑角色翻转交换链与正交浮点平移更新。
+                if (frame_rc == 0 && char_visual)
+                {
+                    if (job.has_char && !job.char_visible)
+                    {
+                        if (char_visual_attached)
+                        {
+                            (void)char_visual->SetContent(nullptr);
+                            char_visual_attached = false;
+                            need_dcomp_commit = true;
+                        }
+                    }
+                    else
+                    {
+                        if (job.has_char && job.char_visible && char_swapchain &&
+                            job.char_slot_idx >= 0 &&
+                            static_cast<std::size_t>(job.char_slot_idx) < kCharSlotCount)
+                        {
+                            SharedSlot& cs =
+                                char_slots[static_cast<std::size_t>(job.char_slot_idx)];
+                            ID3D11Texture2D* backbuf = nullptr;
+                            const HRESULT gb_hr = char_swapchain->GetBuffer(
+                                0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backbuf));
+                            if (is_device_lost_hr(gb_hr))
+                            {
+                                frame_rc = -1;
+                            }
+                            else if (FAILED(gb_hr) || !backbuf || !cs.d3d_tex)
+                            {
+                                safe_release(backbuf);
+                                frame_rc = 1;
+                            }
+                            else
+                            {
+                                const RECT full_rc{0, 0, static_cast<LONG>(char_swap_w),
+                                                   static_cast<LONG>(char_swap_h)};
+                                std::array<RECT, NEKOMOTE_VK_MAX_DIRTY_RECTS> present_rects{};
+                                std::size_t present_count = 0;
+                                RECT present_union{};
+                                const std::size_t raw_count =
+                                    std::min(job.char_dirty_rect_count, present_rects.size());
+                                for (std::size_t ri = 0; ri < raw_count; ++ri)
+                                {
+                                    RECT r = job.char_dirty_rects[ri];
+                                    r.left = std::clamp<LONG>(r.left, 0, full_rc.right);
+                                    r.top = std::clamp<LONG>(r.top, 0, full_rc.bottom);
+                                    r.right = std::clamp<LONG>(r.right, 0, full_rc.right);
+                                    r.bottom = std::clamp<LONG>(r.bottom, 0, full_rc.bottom);
+                                    if (rect_nonempty(r))
+                                    {
+                                        present_rects[present_count++] = r;
+                                        present_union = union_win_rect(present_union, r);
+                                    }
+                                }
+                                if (present_count == 0)
+                                {
+                                    RECT fallback = job.char_dirty_union;
+                                    fallback.left =
+                                        std::clamp<LONG>(fallback.left, 0, full_rc.right);
+                                    fallback.top =
+                                        std::clamp<LONG>(fallback.top, 0, full_rc.bottom);
+                                    fallback.right =
+                                        std::clamp<LONG>(fallback.right, 0, full_rc.right);
+                                    fallback.bottom =
+                                        std::clamp<LONG>(fallback.bottom, 0, full_rc.bottom);
+                                    if (!rect_nonempty(fallback))
+                                        fallback = full_rc;
+                                    present_rects[0] = fallback;
+                                    present_count = 1;
+                                    present_union = fallback;
+                                }
+
+                                const bool warmup = (char_warmup_frames < kCharSwapBufferCount);
+                                RECT cur_copy = rect_nonempty(job.char_copy_union)
+                                                    ? job.char_copy_union
+                                                    : present_union;
+                                cur_copy.left = std::clamp<LONG>(cur_copy.left, 0, full_rc.right);
+                                cur_copy.top = std::clamp<LONG>(cur_copy.top, 0, full_rc.bottom);
+                                cur_copy.right = std::clamp<LONG>(cur_copy.right, 0, full_rc.right);
+                                cur_copy.bottom =
+                                    std::clamp<LONG>(cur_copy.bottom, 0, full_rc.bottom);
+                                if (!rect_nonempty(cur_copy))
+                                    cur_copy = present_union;
+
+                                RECT copy_rc = warmup ? full_rc : cur_copy;
+                                if (!warmup)
+                                {
+                                    for (const RECT& hist : char_recent_dirty)
+                                        copy_rc = union_win_rect(copy_rc, hist);
+                                    copy_rc.left =
+                                        std::clamp<LONG>(copy_rc.left, 0, full_rc.right);
+                                    copy_rc.top = std::clamp<LONG>(copy_rc.top, 0, full_rc.bottom);
+                                    copy_rc.right =
+                                        std::clamp<LONG>(copy_rc.right, 0, full_rc.right);
+                                    copy_rc.bottom =
+                                        std::clamp<LONG>(copy_rc.bottom, 0, full_rc.bottom);
+                                }
+
+                                if (copy_rc.left == 0 && copy_rc.top == 0 &&
+                                    copy_rc.right == full_rc.right &&
+                                    copy_rc.bottom == full_rc.bottom)
+                                {
+                                    d3d_ctx->CopyResource(backbuf, cs.d3d_tex);
+                                }
+                                else
+                                {
+                                    const D3D11_BOX box{static_cast<UINT>(copy_rc.left),
+                                                        static_cast<UINT>(copy_rc.top),
+                                                        0U,
+                                                        static_cast<UINT>(copy_rc.right),
+                                                        static_cast<UINT>(copy_rc.bottom),
+                                                        1U};
+                                    d3d_ctx->CopySubresourceRegion(
+                                        backbuf, 0U, static_cast<UINT>(copy_rc.left),
+                                        static_cast<UINT>(copy_rc.top), 0U, cs.d3d_tex, 0U, &box);
+                                }
+                                backbuf->Release();
+                                touched_d3d_shared = true;
+
+                                char_recent_dirty[char_recent_head] = cur_copy;
+                                char_recent_head = (char_recent_head + 1U) % kDirtyHistoryCount;
+                                if (char_warmup_frames < kCharSwapBufferCount)
+                                    ++char_warmup_frames;
+
+                                const bool full_present =
+                                    warmup ||
+                                    (present_count == 1U && present_rects[0].left == 0 &&
+                                     present_rects[0].top == 0 &&
+                                     present_rects[0].right == full_rc.right &&
+                                     present_rects[0].bottom == full_rc.bottom);
+                                HRESULT phr = S_OK;
+                                if (full_present)
+                                {
+                                    phr = char_swapchain->Present(0, 0);
+                                }
+                                else
+                                {
+                                    DXGI_PRESENT_PARAMETERS pp{};
+                                    pp.DirtyRectsCount = static_cast<UINT>(present_count);
+                                    pp.pDirtyRects = present_rects.data();
+                                    phr = char_swapchain->Present1(0, 0, &pp);
+                                }
+
+                                if (is_device_lost_hr(phr))
+                                {
+                                    std::fprintf(stderr,
+                                                 "[dcomp_vk] char Present device lost: 0x%08lx\n",
+                                                 static_cast<unsigned long>(phr));
+                                    frame_rc = -1;
+                                }
+                                else if (FAILED(phr))
+                                {
+                                    frame_rc = 1;
+                                }
+                                else if (!char_visual_attached)
+                                {
+                                    // 先完成新交换链首帧 Present(0,0)，再在同一 DComp 事务中原子提交不可变整数偏移与新交换链绑定，零闪烁无缝切换。
+                                    (void)char_visual->SetOffsetX(static_cast<float>(char_swap_left));
+                                    (void)char_visual->SetOffsetY(static_cast<float>(char_swap_top));
+                                    (void)char_visual->SetContent(char_swapchain);
+                                    char_visual_attached = true;
                                     need_dcomp_commit = true;
                                 }
                             }
                         }
                     }
+                }
+
+                // 3. 控件虚拟表面更新（交互拖动期间采用 256px 滞回裁剪并跳过 Trim 页表回收，消除拖动窗口卡顿与高占用）。
+                if (frame_rc == 0 && job.has_ui && ui_visual)
+                {
+                    if (!job.ui_visible)
+                    {
+                        if (ui_visual_attached)
+                        {
+                            (void)ui_visual->SetContent(nullptr);
+                            ui_visual_attached = false;
+                            if (ui_surface)
+                                (void)ui_surface->Trim(nullptr, 0U);
+                            ui_clip_valid = false;
+                            ui_trim_valid = false;
+                            need_dcomp_commit = true;
+                        }
+                    }
+                    else if (job.ui_slot_idx >= 0 &&
+                             static_cast<std::size_t>(job.ui_slot_idx) < kUiSlotCount)
+                    {
+                        SharedSlot& us = ui_slots[static_cast<std::size_t>(job.ui_slot_idx)];
+                        if (us.d3d_tex && us.width > 0 && us.height > 0 &&
+                            ensure_ui_surface_on_worker(us.width, us.height))
+                        {
+                            RECT ur = job.ui_dirty_rect;
+                            ur.left = std::clamp<LONG>(ur.left, 0, us.width);
+                            ur.top = std::clamp<LONG>(ur.top, 0, us.height);
+                            ur.right = std::clamp<LONG>(ur.right, 0, us.width);
+                            ur.bottom = std::clamp<LONG>(ur.bottom, 0, us.height);
+                            if (rect_nonempty(ur))
+                            {
+                                ID3D11Texture2D* surf_tex = nullptr;
+                                POINT surf_off{};
+                                const HRESULT hr = ui_surface->BeginDraw(
+                                    &ur, __uuidof(ID3D11Texture2D),
+                                    reinterpret_cast<void**>(&surf_tex), &surf_off);
+                                if (is_device_lost_hr(hr))
+                                {
+                                    frame_rc = -1;
+                                }
+                                else if (FAILED(hr) || !surf_tex)
+                                {
+                                    safe_release(surf_tex);
+                                    frame_rc = 1;
+                                }
+                                else
+                                {
+                                    const D3D11_BOX box{static_cast<UINT>(ur.left),
+                                                        static_cast<UINT>(ur.top),
+                                                        0U,
+                                                        static_cast<UINT>(ur.right),
+                                                        static_cast<UINT>(ur.bottom),
+                                                        1U};
+                                    d3d_ctx->CopySubresourceRegion(
+                                        surf_tex, 0U, static_cast<UINT>(surf_off.x),
+                                        static_cast<UINT>(surf_off.y), 0U, us.d3d_tex, 0U, &box);
+                                    surf_tex->Release();
+                                    const HRESULT end_hr = ui_surface->EndDraw();
+                                    touched_d3d_shared = true;
+                                    if (is_device_lost_hr(end_hr))
+                                    {
+                                        frame_rc = -1;
+                                    }
+                                    else if (FAILED(end_hr))
+                                    {
+                                        frame_rc = 1;
+                                    }
+                                    else
+                                    {
+                                        const LONG align_px = job.ui_interacting ? 256L : 32L;
+                                        const LONG pad_px = job.ui_interacting ? 128L : 0L;
+                                        RECT raw_live = job.ui_live_bounds;
+                                        RECT desired{
+                                            std::clamp<LONG>(
+                                                ((raw_live.left - pad_px) / align_px) * align_px, 0,
+                                                us.width),
+                                            std::clamp<LONG>(
+                                                ((raw_live.top - pad_px) / align_px) * align_px, 0,
+                                                us.height),
+                                            std::clamp<LONG>(
+                                                ((raw_live.right + pad_px + align_px - 1) /
+                                                 align_px) *
+                                                    align_px,
+                                                0, us.width),
+                                            std::clamp<LONG>(
+                                                ((raw_live.bottom + pad_px + align_px - 1) /
+                                                 align_px) *
+                                                    align_px,
+                                                0, us.height)};
+                                        if (rect_nonempty(desired))
+                                        {
+                                            const bool need_clip_update =
+                                                !ui_clip_valid ||
+                                                (job.ui_interacting
+                                                     ? !rect_contains_win(applied_ui_clip, raw_live)
+                                                     : (desired.left != applied_ui_clip.left ||
+                                                        desired.top != applied_ui_clip.top ||
+                                                        desired.right != applied_ui_clip.right ||
+                                                        desired.bottom != applied_ui_clip.bottom));
+                                            if (need_clip_update)
+                                            {
+                                                const D2D_RECT_F clip_f{
+                                                    static_cast<float>(desired.left),
+                                                    static_cast<float>(desired.top),
+                                                    static_cast<float>(desired.right),
+                                                    static_cast<float>(desired.bottom)};
+                                                (void)ui_visual->SetClip(clip_f);
+                                                applied_ui_clip = desired;
+                                                ui_clip_valid = true;
+                                            }
+                                            if (!job.ui_interacting)
+                                            {
+                                                const LONG cur_area =
+                                                    (desired.right - desired.left) *
+                                                    (desired.bottom - desired.top);
+                                                const LONG prev_area =
+                                                    ui_trim_valid
+                                                        ? ((trimmed_ui_rect.right -
+                                                            trimmed_ui_rect.left) *
+                                                           (trimmed_ui_rect.bottom -
+                                                            trimmed_ui_rect.top))
+                                                        : std::numeric_limits<LONG>::max();
+                                                if (!ui_trim_valid ||
+                                                    prev_area - cur_area > 65536L ||
+                                                    !rect_contains_win(trimmed_ui_rect, desired))
+                                                {
+                                                    (void)ui_surface->Trim(&desired, 1U);
+                                                    trimmed_ui_rect = desired;
+                                                    ui_trim_valid = true;
+                                                }
+                                            }
+                                            else
+                                            {
+                                                trimmed_ui_rect =
+                                                    union_win_rect(trimmed_ui_rect, ur);
+                                                ui_trim_valid = true;
+                                            }
+                                        }
+                                        if (!ui_visual_attached)
+                                        {
+                                            (void)ui_visual->SetContent(ui_surface);
+                                            ui_visual_attached = true;
+                                        }
+                                        need_dcomp_commit = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (frame_rc == 0 && need_dcomp_commit && dcomp_device)
+                {
+                    const HRESULT chr = dcomp_device->Commit();
+                    if (is_device_lost_hr(chr))
+                        frame_rc = -1;
+                    if (!char_visual || char_visual_attached || (job.has_char && !job.char_visible))
+                        safe_release(retired_char_swapchain);
                 }
             }
 
@@ -903,39 +1057,40 @@ struct DCompVkPresenter::Impl
                     frame_rc = -1;
             }
 
-            if (frame_rc == 0 && need_dcomp_commit && dcomp_device)
-            {
-                const HRESULT chr = dcomp_device->Commit();
-                if (is_device_lost_hr(chr))
-                    frame_rc = -1;
-                else if (FAILED(chr))
-                    frame_rc = 1;
-            }
-
             if (frame_rc != 0)
                 async_present_status.store(frame_rc, std::memory_order_release);
 
             {
                 std::lock_guard<std::mutex> lock(present_mutex_);
-                if (job.has_bg && !job.bg_transparent_empty)
+                if (job.is_legacy)
                 {
                     if (d3d_done > 0)
-                        bg_slot.d3d_done_value = d3d_done;
-                    bg_slot.busy_in_present = false;
+                        legacy_slot.d3d_done_value = d3d_done;
+                    legacy_slot.busy_in_present = false;
                 }
-                if (job.has_char && job.char_visible && job.char_slot >= 0 &&
-                    static_cast<std::size_t>(job.char_slot) < kSharedSlotCount)
+                if (job.bg_slot_idx >= 0 &&
+                    static_cast<std::size_t>(job.bg_slot_idx) < kBgSlotCount)
                 {
-                    SharedSlot& cs = char_slots[static_cast<std::size_t>(job.char_slot)];
+                    SharedSlot& s = bg_slots[static_cast<std::size_t>(job.bg_slot_idx)];
                     if (d3d_done > 0)
-                        cs.d3d_done_value = d3d_done;
-                    cs.busy_in_present = false;
+                        s.d3d_done_value = d3d_done;
+                    s.busy_in_present = false;
                 }
-                if (job.has_ui && job.ui_visible)
+                if (job.char_slot_idx >= 0 &&
+                    static_cast<std::size_t>(job.char_slot_idx) < kCharSlotCount)
                 {
+                    SharedSlot& s = char_slots[static_cast<std::size_t>(job.char_slot_idx)];
                     if (d3d_done > 0)
-                        ui_slot.d3d_done_value = d3d_done;
-                    ui_slot.busy_in_present = false;
+                        s.d3d_done_value = d3d_done;
+                    s.busy_in_present = false;
+                }
+                if (job.ui_slot_idx >= 0 &&
+                    static_cast<std::size_t>(job.ui_slot_idx) < kUiSlotCount)
+                {
+                    SharedSlot& s = ui_slots[static_cast<std::size_t>(job.ui_slot_idx)];
+                    if (d3d_done > 0)
+                        s.d3d_done_value = d3d_done;
+                    s.busy_in_present = false;
                 }
                 present_busy = false;
             }
@@ -1072,12 +1227,13 @@ struct DCompVkPresenter::Impl
 
         slot.width = w;
         slot.height = h;
+        slot.stale_rect = {0, 0, static_cast<LONG>(w), static_cast<LONG>(h)};
         slot.d3d_done_value = 0;
         slot.busy_in_present = false;
         return true;
     }
 
-    void destroy_char_swap_resources() noexcept
+    void destroy_char_swap_resources(bool keep_retired_visual) noexcept
     {
         drain_present_worker();
         if (device)
@@ -1085,14 +1241,28 @@ struct DCompVkPresenter::Impl
         wait_d3d_idle();
         for (auto& s : char_slots)
             destroy_single_slot(s);
-        if (char_visual)
-            (void)char_visual->SetContent(nullptr);
+        safe_release(retired_char_swapchain);
+        if (keep_retired_visual && char_visual_attached && char_swapchain)
+        {
+            retired_char_swapchain = char_swapchain;
+            char_swapchain = nullptr;
+        }
+        else
+        {
+            if (char_visual && char_visual_attached)
+            {
+                (void)char_visual->SetContent(nullptr);
+                if (dcomp_device)
+                    (void)dcomp_device->Commit();
+            }
+            safe_release(char_swapchain);
+        }
         char_visual_attached = false;
-        if (dcomp_device)
-            (void)dcomp_device->Commit();
-        safe_release(char_swapchain);
         char_swap_w = 0;
         char_swap_h = 0;
+        char_swap_left = 0;
+        char_swap_top = 0;
+        char_swap_opaque = false;
         char_warmup_frames = 0;
         char_recent_dirty = {};
         char_recent_head = 0;
@@ -1101,26 +1271,54 @@ struct DCompVkPresenter::Impl
 
     void destroy_swap_resources() noexcept
     {
-        destroy_char_swap_resources();
-        destroy_single_slot(bg_slot);
-        destroy_single_slot(ui_slot);
+        drain_present_worker();
+        if (device)
+            (void)vkDeviceWaitIdle(device);
+        wait_d3d_idle();
+
+        for (auto& s : bg_slots)
+            destroy_single_slot(s);
+        for (auto& s : char_slots)
+            destroy_single_slot(s);
+        for (auto& s : ui_slots)
+            destroy_single_slot(s);
+        destroy_single_slot(legacy_slot);
+
         if (bg_visual)
             (void)bg_visual->SetContent(nullptr);
-        bg_visual_attached = false;
-        safe_release(bg_surface);
-        bg_surf_w = bg_surf_h = 0;
+        if (char_visual)
+            (void)char_visual->SetContent(nullptr);
         if (ui_visual)
-        {
             (void)ui_visual->SetContent(nullptr);
-            (void)ui_visual->SetClip(static_cast<IDCompositionClip*>(nullptr));
-        }
-        ui_visual_attached = false;
-        ui_clip_valid = false;
-        applied_ui_clip = {};
-        safe_release(ui_surface);
-        ui_surf_w = ui_surf_h = 0;
+        if (root_visual && legacy_visual_attached)
+            (void)root_visual->SetContent(nullptr);
         if (dcomp_device)
             (void)dcomp_device->Commit();
+
+        bg_visual_attached = false;
+        char_visual_attached = false;
+        ui_visual_attached = false;
+        legacy_visual_attached = false;
+        ui_clip_valid = false;
+        ui_trim_valid = false;
+
+        safe_release(bg_surface);
+        safe_release(retired_char_swapchain);
+        safe_release(char_swapchain);
+        safe_release(ui_surface);
+        safe_release(legacy_swapchain);
+
+        bg_surf_w = bg_surf_h = 0;
+        char_swap_w = char_swap_h = 0;
+        char_swap_left = char_swap_top = 0;
+        char_swap_opaque = false;
+        ui_surf_w = ui_surf_h = 0;
+        legacy_w = legacy_h = 0;
+        char_warmup_frames = 0;
+        char_recent_dirty = {};
+        char_recent_head = 0;
+        next_bg_slot = next_char_slot = next_ui_slot = 0;
+
         pending = false;
         recording = false;
         legacy_present_frame = false;
@@ -1233,6 +1431,7 @@ struct DCompVkPresenter::Impl
             return true;
         if (device)
             (void)vkDeviceWaitIdle(device);
+
         if (bg_cache_image)
             vkDestroyImage(device, bg_cache_image, nullptr);
         if (bg_cache_memory)
@@ -1316,6 +1515,7 @@ struct DCompVkPresenter::Impl
         output_w = w;
         output_h = h;
         output_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        output_dirty_by_ui_rc = {};
         return true;
     }
 
@@ -1343,25 +1543,6 @@ struct DCompVkPresenter::Impl
             FAILED(root_visual->AddVisual(ui_visual, TRUE, char_visual)))
             return false;
 
-        (void)char_visual->SetOffsetX(static_cast<float>(applied_char_x));
-        (void)char_visual->SetOffsetY(static_cast<float>(applied_char_y));
-        if (bg_surface && bg_visual_attached)
-            (void)bg_visual->SetContent(bg_surface);
-        if (char_swapchain && char_visual_attached)
-            (void)char_visual->SetContent(char_swapchain);
-        if (ui_surface && ui_visual_attached)
-        {
-            (void)ui_visual->SetContent(ui_surface);
-            if (ui_clip_valid && rect_nonempty(applied_ui_clip))
-            {
-                const D2D_RECT_F clip_f{static_cast<float>(applied_ui_clip.left),
-                                        static_cast<float>(applied_ui_clip.top),
-                                        static_cast<float>(applied_ui_clip.right),
-                                        static_cast<float>(applied_ui_clip.bottom)};
-                (void)ui_visual->SetClip(clip_f);
-            }
-        }
-
         if (FAILED(dcomp_device->CreateTargetForHwnd(target_hwnd, TRUE, &dcomp_target)) ||
             !dcomp_target)
             return false;
@@ -1371,51 +1552,55 @@ struct DCompVkPresenter::Impl
         return true;
     }
 
-    bool ensure_char_swapchain_and_slots(int w, int h) noexcept
+    bool ensure_char_swapchain_and_slots(int cw, int ch, int surf_left, int surf_top) noexcept
     {
-        if (w == char_swap_w && h == char_swap_h && char_swapchain != nullptr &&
-            char_slots[0].vk_image != VK_NULL_HANDLE)
+        if (cw == char_swap_w && ch == char_swap_h && surf_left == char_swap_left &&
+            surf_top == char_swap_top && opaque_char_backdrop == char_swap_opaque &&
+            char_swapchain != nullptr && char_slots[0].vk_image != VK_NULL_HANDLE)
             return true;
-        if (w <= 0 || h <= 0 || !d3d_device || !dxgi_factory || !dcomp_device || !char_visual)
+        if (cw <= 0 || ch <= 0 || !d3d_device || !dxgi_factory || !dcomp_device || !char_visual)
             return false;
 
-        destroy_char_swap_resources();
+        destroy_char_swap_resources(/*keep_retired_visual=*/true);
 
         DXGI_SWAP_CHAIN_DESC1 scd{};
-        scd.Width = static_cast<UINT>(w);
-        scd.Height = static_cast<UINT>(h);
+        scd.Width = static_cast<UINT>(cw);
+        scd.Height = static_cast<UINT>(ch);
         scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         scd.SampleDesc.Count = 1;
         scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        scd.BufferCount = static_cast<UINT>(kSwapBufferCount);
+        scd.BufferCount = static_cast<UINT>(kCharSwapBufferCount);
         scd.Scaling = DXGI_SCALING_STRETCH;
-        // 壁纸模式下采用 DXGI_ALPHA_MODE_IGNORE（由独显预先贴入静态背景底图），触发 DWM 不透明遮挡剔除，
-        // 免除核显每帧采样底层 bg_visual 与 Alpha 混合；透明桌宠模式使用 DXGI_ALPHA_MODE_PREMULTIPLIED。
         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         scd.AlphaMode =
             opaque_char_backdrop ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED;
         scd.Flags = 0U;
 
-        const HRESULT hr =
-            dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr, &char_swapchain);
+        const HRESULT hr = dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr,
+                                                                       &char_swapchain);
         if (FAILED(hr) || !char_swapchain)
         {
-            std::fprintf(stderr, "[dcomp_vk] CreateSwapChainForComposition failed: 0x%08lx\n",
+            std::fprintf(stderr, "[dcomp_vk] CreateSwapChainForComposition(char) failed: 0x%08lx\n",
                          static_cast<unsigned long>(hr));
+            destroy_char_swap_resources(false);
             return false;
         }
 
         for (auto& slot : char_slots)
         {
-            if (!ensure_single_slot(slot, w, h))
+            if (!ensure_single_slot(slot, cw, ch))
             {
-                destroy_char_swap_resources();
+                destroy_char_swap_resources(false);
                 return false;
             }
         }
 
-        char_swap_w = w;
-        char_swap_h = h;
+        char_swap_w = cw;
+        char_swap_h = ch;
+        char_swap_left = surf_left;
+        char_swap_top = surf_top;
+        char_swap_opaque = opaque_char_backdrop;
+        char_visual_attached = false;
         char_warmup_frames = 0;
         char_recent_dirty = {};
         char_recent_head = 0;
@@ -1423,25 +1608,92 @@ struct DCompVkPresenter::Impl
         return true;
     }
 
-    std::size_t acquire_free_char_slot() noexcept
+    bool ensure_legacy_swapchain(int w, int h) noexcept
+    {
+        if (w == legacy_w && h == legacy_h && legacy_swapchain &&
+            legacy_slot.vk_image != VK_NULL_HANDLE)
+            return true;
+        if (w <= 0 || h <= 0 || !d3d_device || !dxgi_factory || !dcomp_device || !root_visual)
+            return false;
+
+        drain_present_worker();
+        if (device)
+            (void)vkDeviceWaitIdle(device);
+        wait_d3d_idle();
+        destroy_single_slot(legacy_slot);
+        safe_release(legacy_swapchain);
+
+        DXGI_SWAP_CHAIN_DESC1 scd{};
+        scd.Width = static_cast<UINT>(w);
+        scd.Height = static_cast<UINT>(h);
+        scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        scd.SampleDesc.Count = 1;
+        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.BufferCount = 3;
+        scd.Scaling = DXGI_SCALING_STRETCH;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        if (FAILED(dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr,
+                                                               &legacy_swapchain)) ||
+            !legacy_swapchain || !ensure_single_slot(legacy_slot, w, h))
+        {
+            destroy_single_slot(legacy_slot);
+            safe_release(legacy_swapchain);
+            return false;
+        }
+        (void)root_visual->RemoveAllVisuals();
+        if (FAILED(root_visual->SetContent(legacy_swapchain)) || FAILED(dcomp_device->Commit()))
+        {
+            destroy_single_slot(legacy_slot);
+            safe_release(legacy_swapchain);
+            return false;
+        }
+        legacy_visual_attached = true;
+        legacy_w = w;
+        legacy_h = h;
+        return true;
+    }
+
+    template <std::size_t N>
+    std::size_t acquire_free_pool_slot(std::array<SharedSlot, N>& pool,
+                                       std::size_t& cursor) noexcept
     {
         {
             std::lock_guard<std::mutex> lock(present_mutex_);
-            for (std::size_t attempt = 0; attempt < kSharedSlotCount; ++attempt)
+            for (std::size_t attempt = 0; attempt < N; ++attempt)
             {
-                const std::size_t cand = (next_char_slot + attempt) % kSharedSlotCount;
-                if (!char_slots[cand].busy_in_present)
+                const std::size_t cand = (cursor + attempt) % N;
+                if (!pool[cand].busy_in_present)
                 {
-                    next_char_slot = (cand + 1U) % kSharedSlotCount;
+                    cursor = (cand + 1U) % N;
                     return cand;
                 }
             }
         }
         drain_present_worker();
         std::lock_guard<std::mutex> lock(present_mutex_);
-        const std::size_t idx = next_char_slot % kSharedSlotCount;
-        next_char_slot = (idx + 1U) % kSharedSlotCount;
+        const std::size_t idx = cursor % N;
+        cursor = (idx + 1U) % N;
         return idx;
+    }
+
+    void wait_until_bg_or_ui_dequeued(bool wait_bg, bool wait_ui) noexcept
+    {
+        if (!wait_bg && !wait_ui)
+            return;
+        std::unique_lock<std::mutex> lock(present_mutex_);
+        if (!present_worker_started)
+            return;
+        present_dequeued_cv_.wait(lock, [&]
+        {
+            if (present_stopping || !queued_job_.valid)
+                return true;
+            if (wait_bg && queued_job_.has_bg)
+                return false;
+            if (wait_ui && queued_job_.has_ui)
+                return false;
+            return true;
+        });
     }
 
     bool submit_recorded_commands(bool signal_d3d_bridge, std::uint64_t wait_d3d_val,
@@ -1870,7 +2122,6 @@ void DCompVkPresenter::init(HWND hwnd, std::string_view pci_selector, bool trans
                 throw std::runtime_error("cannot import d3d_to_vk D3D11 fence into Vulkan");
             }
 
-            // 绑定同卡 IDXGIDevice 以原生支持 CreateSurface (静态背景) 与 CreateVirtualSurface (按需 UI)。
             const HRESULT dcomp_hr = ::DCompositionCreateDevice(
                 dxgi_dev1, __uuidof(IDCompositionDevice),
                 reinterpret_cast<void**>(&p.dcomp_device));
@@ -1934,6 +2185,11 @@ bool DCompVkPresenter::begin_layered_frame(int width, int height,
         return false;
     if (!wait_ready())
         return false;
+
+    p.opaque_char_backdrop = !p.transparent_alpha && (plan.bg_transparent_empty == 0);
+    if (plan.bg_dirty != 0 && plan.bg_transparent_empty != 0)
+        p.bg_cache_valid = false;
+
     if (!p.ensure_output_image(width, height))
         return false;
 
@@ -1941,16 +2197,18 @@ bool DCompVkPresenter::begin_layered_frame(int width, int height,
     const bool need_char_gpu = (plan.char_dirty != 0 && plan.char_visible != 0);
     const bool need_ui_gpu = (plan.ui_dirty != 0 && plan.ui_visible != 0);
 
+    // 若队列中尚有未取走的局部 UI/背景任务，短暂等待工作线程取走任务即可并行使用另一组双缓冲槽，无需排空整个呈现线程。
+    p.wait_until_bg_or_ui_dequeued(need_bg_gpu, need_ui_gpu);
+
+    p.frame_used_bg_slot = false;
+    p.frame_used_char_slot = false;
+    p.frame_used_ui_slot = false;
+    p.frame_char_modified_rc = {};
+
     if (need_bg_gpu)
     {
-        bool bg_busy = false;
-        {
-            std::lock_guard<std::mutex> lock(p.present_mutex_);
-            bg_busy = p.bg_slot.busy_in_present;
-        }
-        if (bg_busy)
-            p.drain_present_worker();
-        if (!p.ensure_single_slot(p.bg_slot, width, height))
+        p.frame_bg_slot_idx = p.acquire_free_pool_slot(p.bg_slots, p.next_bg_slot);
+        if (!p.ensure_single_slot(p.bg_slots[p.frame_bg_slot_idx], width, height))
             return false;
     }
 
@@ -1958,27 +2216,21 @@ bool DCompVkPresenter::begin_layered_frame(int width, int height,
     {
         const int cw = plan.char_surface_rect.right - plan.char_surface_rect.left;
         const int ch = plan.char_surface_rect.bottom - plan.char_surface_rect.top;
-        if (cw <= 0 || ch <= 0 || !p.ensure_char_swapchain_and_slots(cw, ch))
+        if (cw <= 0 || ch <= 0 ||
+            !p.ensure_char_swapchain_and_slots(cw, ch, plan.char_surface_rect.left,
+                                               plan.char_surface_rect.top))
+        {
             return false;
-        p.frame_char_slot_idx = p.acquire_free_char_slot();
+        }
+        p.frame_char_slot_idx = p.acquire_free_pool_slot(p.char_slots, p.next_char_slot);
     }
 
     if (need_ui_gpu)
     {
-        bool ui_busy = false;
-        {
-            std::lock_guard<std::mutex> lock(p.present_mutex_);
-            ui_busy = p.ui_slot.busy_in_present;
-        }
-        if (ui_busy)
-            p.drain_present_worker();
-        if (!p.ensure_single_slot(p.ui_slot, width, height))
+        p.frame_ui_slot_idx = p.acquire_free_pool_slot(p.ui_slots, p.next_ui_slot);
+        if (!p.ensure_single_slot(p.ui_slots[p.frame_ui_slot_idx], width, height))
             return false;
     }
-
-    p.frame_used_bg_slot = false;
-    p.frame_used_char_slot = false;
-    p.frame_used_ui_slot = false;
 
     if (!need_bg_gpu && !need_char_gpu && !need_ui_gpu)
     {
@@ -2014,12 +2266,15 @@ bool DCompVkPresenter::begin_layered_frame(int width, int height,
 void DCompVkPresenter::record_bg_blit() noexcept
 {
     auto& p = *impl_;
-    if (!p.recording || !p.layered_recording || p.bg_slot.vk_image == VK_NULL_HANDLE)
+    if (!p.recording || !p.layered_recording || p.frame_bg_slot_idx >= kBgSlotCount)
+        return;
+    Impl::SharedSlot& bs = p.bg_slots[p.frame_bg_slot_idx];
+    if (bs.vk_image == VK_NULL_HANDLE)
         return;
 
     record_barrier(p.commands, p.output_image, p.output_layout,
                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    record_barrier(p.commands, p.bg_slot.vk_image, VK_IMAGE_LAYOUT_UNDEFINED,
+    record_barrier(p.commands, bs.vk_image, VK_IMAGE_LAYOUT_UNDEFINED,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
 
     VkImageBlit blit{};
@@ -2027,10 +2282,9 @@ void DCompVkPresenter::record_bg_blit() noexcept
     blit.srcOffsets[0] = {0, p.output_h, 0};
     blit.srcOffsets[1] = {p.output_w, 0, 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[1] = {p.bg_slot.width, p.bg_slot.height, 1};
-    vkCmdBlitImage(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   p.bg_slot.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                   VK_FILTER_NEAREST);
+    blit.dstOffsets[1] = {bs.width, bs.height, 1};
+    vkCmdBlitImage(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bs.vk_image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
 
     if (p.opaque_char_backdrop && p.bg_cache_image != VK_NULL_HANDLE)
     {
@@ -2049,46 +2303,13 @@ void DCompVkPresenter::record_bg_blit() noexcept
         p.bg_cache_valid = true;
     }
 
-    record_barrier(p.commands, p.bg_slot.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    record_barrier(p.commands, bs.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    VK_IMAGE_LAYOUT_GENERAL);
     record_barrier(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     p.output_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    p.output_dirty_by_ui_rc = {};
     p.frame_used_bg_slot = true;
-}
-
-void DCompVkPresenter::record_prepare_char_backdrop(nekomote_vk_rect char_surface_rect) noexcept
-{
-    auto& p = *impl_;
-    if (!p.recording || !p.layered_recording)
-        return;
-    if (!p.opaque_char_backdrop || !p.bg_cache_valid || p.bg_cache_image == VK_NULL_HANDLE)
-    {
-        record_clear_rect(char_surface_rect);
-        return;
-    }
-
-    const int x0 = std::clamp<int>(char_surface_rect.left, 0, p.output_w);
-    const int x1 = std::clamp<int>(char_surface_rect.right, 0, p.output_w);
-    const int y0 = std::clamp<int>(p.output_h - char_surface_rect.bottom, 0, p.output_h);
-    const int y1 = std::clamp<int>(p.output_h - char_surface_rect.top, 0, p.output_h);
-    if (x1 <= x0 || y1 <= y0)
-        return;
-
-    record_barrier(p.commands, p.output_image, p.output_layout,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkImageCopy copy_region{};
-    copy_region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy_region.srcOffset = {x0, y0, 0};
-    copy_region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy_region.dstOffset = {x0, y0, 0};
-    copy_region.extent = {static_cast<std::uint32_t>(x1 - x0),
-                          static_cast<std::uint32_t>(y1 - y0), 1U};
-    vkCmdCopyImage(p.commands, p.bg_cache_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   p.output_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy_region);
-    record_barrier(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    p.output_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 }
 
 void DCompVkPresenter::record_clear_rect(nekomote_vk_rect screen_rect) noexcept
@@ -2123,17 +2344,131 @@ void DCompVkPresenter::record_clear_rect(nekomote_vk_rect screen_rect) noexcept
     vkCmdEndRendering(p.commands);
 }
 
-void DCompVkPresenter::record_char_blit(nekomote_vk_rect char_surface_rect) noexcept
+void DCompVkPresenter::record_prepare_char_backdrop(nekomote_vk_rect backdrop_rect) noexcept
 {
     auto& p = *impl_;
-    if (!p.recording || !p.layered_recording || p.frame_char_slot_idx >= kSharedSlotCount)
+    if (!p.recording || !p.layered_recording)
         return;
 
-    Impl::SharedSlot& slot = p.char_slots[p.frame_char_slot_idx];
-    const RECT sr = clamp_win_rect(char_surface_rect, p.output_w, p.output_h);
-    if (!rect_nonempty(sr) || slot.vk_image == VK_NULL_HANDLE ||
-        (sr.right - sr.left) != slot.width || (sr.bottom - sr.top) != slot.height)
+    RECT bd_rc = clamp_win_rect(backdrop_rect, p.output_w, p.output_h);
+    RECT ui_rc = p.output_dirty_by_ui_rc;
+    ui_rc.left = std::clamp<LONG>(ui_rc.left, 0, p.output_w);
+    ui_rc.top = std::clamp<LONG>(ui_rc.top, 0, p.output_h);
+    ui_rc.right = std::clamp<LONG>(ui_rc.right, 0, p.output_w);
+    ui_rc.bottom = std::clamp<LONG>(ui_rc.bottom, 0, p.output_h);
+    p.output_dirty_by_ui_rc = {};
+
+    std::array<RECT, 2> restore_rects{};
+    std::size_t restore_count = 0;
+    if (rect_nonempty(ui_rc) && rect_nonempty(bd_rc))
+    {
+        const bool overlaps = (ui_rc.left < bd_rc.right && ui_rc.right > bd_rc.left &&
+                               ui_rc.top < bd_rc.bottom && ui_rc.bottom > bd_rc.top);
+        if (overlaps)
+        {
+            restore_rects[restore_count++] = union_win_rect(bd_rc, ui_rc);
+        }
+        else
+        {
+            restore_rects[restore_count++] = ui_rc;
+            restore_rects[restore_count++] = bd_rc;
+        }
+    }
+    else if (rect_nonempty(bd_rc))
+    {
+        restore_rects[restore_count++] = bd_rc;
+    }
+    else if (rect_nonempty(ui_rc))
+    {
+        restore_rects[restore_count++] = ui_rc;
+    }
+    if (restore_count == 0)
         return;
+
+    if (!p.opaque_char_backdrop || !p.bg_cache_valid || p.bg_cache_image == VK_NULL_HANDLE ||
+        p.bg_cache_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+    {
+        for (std::size_t i = 0; i < restore_count; ++i)
+        {
+            const RECT& r = restore_rects[i];
+            record_clear_rect({static_cast<int32_t>(r.left), static_cast<int32_t>(r.top),
+                               static_cast<int32_t>(r.right), static_cast<int32_t>(r.bottom)});
+        }
+        return;
+    }
+
+    std::array<VkImageCopy, 2> copies{};
+    std::uint32_t copy_count = 0;
+    for (std::size_t i = 0; i < restore_count; ++i)
+    {
+        const RECT& r = restore_rects[i];
+        const int x0 = std::clamp<int>(r.left, 0, p.output_w);
+        const int x1 = std::clamp<int>(r.right, 0, p.output_w);
+        const int y0 = std::clamp<int>(p.output_h - r.bottom, 0, p.output_h);
+        const int y1 = std::clamp<int>(p.output_h - r.top, 0, p.output_h);
+        if (x1 <= x0 || y1 <= y0)
+            continue;
+        VkImageCopy& c = copies[copy_count++];
+        c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.srcOffset = {x0, y0, 0};
+        c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.dstOffset = {x0, y0, 0};
+        c.extent = {static_cast<std::uint32_t>(x1 - x0), static_cast<std::uint32_t>(y1 - y0), 1U};
+    }
+    if (copy_count == 0)
+        return;
+
+    record_barrier(p.commands, p.output_image, p.output_layout,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(p.commands, p.bg_cache_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   p.output_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copy_count,
+                   copies.data());
+    record_barrier(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    p.output_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+}
+
+void DCompVkPresenter::record_char_blit(nekomote_vk_rect char_surface_rect,
+                                        nekomote_vk_rect char_dirty_rect) noexcept
+{
+    auto& p = *impl_;
+    if (!p.recording || !p.layered_recording || p.frame_char_slot_idx >= kCharSlotCount)
+        return;
+    Impl::SharedSlot& slot = p.char_slots[p.frame_char_slot_idx];
+    const int surf_l = std::max<int>(0, char_surface_rect.left);
+    const int surf_t = std::max<int>(0, char_surface_rect.top);
+    const int surf_w = char_surface_rect.right - char_surface_rect.left;
+    const int surf_h = char_surface_rect.bottom - char_surface_rect.top;
+    if (slot.vk_image == VK_NULL_HANDLE || surf_w <= 0 || surf_h <= 0)
+        return;
+
+    const int cw = std::min({surf_w, slot.width, p.output_w - surf_l});
+    const int ch = std::min({surf_h, slot.height, p.output_h - surf_t});
+    if (cw <= 0 || ch <= 0)
+        return;
+
+    const RECT full_rc{0, 0, static_cast<LONG>(cw), static_cast<LONG>(ch)};
+    RECT cur_mod = clamp_win_rect(char_dirty_rect, cw, ch);
+    if (!rect_nonempty(cur_mod))
+        cur_mod = full_rc;
+    p.frame_char_modified_rc = cur_mod;
+
+    for (auto& s : p.char_slots)
+        s.stale_rect = union_win_rect(s.stale_rect, cur_mod);
+
+    RECT blit_rc = slot.stale_rect;
+    blit_rc.left = std::clamp<LONG>(blit_rc.left, 0, full_rc.right);
+    blit_rc.top = std::clamp<LONG>(blit_rc.top, 0, full_rc.bottom);
+    blit_rc.right = std::clamp<LONG>(blit_rc.right, 0, full_rc.right);
+    blit_rc.bottom = std::clamp<LONG>(blit_rc.bottom, 0, full_rc.bottom);
+    if (!rect_nonempty(blit_rc))
+        blit_rc = cur_mod;
+    slot.stale_rect = {0, 0, 0, 0};
+
+    const int sx0 = surf_l + static_cast<int>(blit_rc.left);
+    const int sx1 = surf_l + static_cast<int>(blit_rc.right);
+    const int sy_top = surf_t + static_cast<int>(blit_rc.top);
+    const int sy_bot = surf_t + static_cast<int>(blit_rc.bottom);
 
     record_barrier(p.commands, p.output_image, p.output_layout,
                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -2142,13 +2477,15 @@ void DCompVkPresenter::record_char_blit(nekomote_vk_rect char_surface_rect) noex
 
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[0] = {static_cast<std::int32_t>(sr.left),
-                          static_cast<std::int32_t>(p.output_h - sr.top), 0};
-    blit.srcOffsets[1] = {static_cast<std::int32_t>(sr.right),
-                          static_cast<std::int32_t>(p.output_h - sr.bottom), 1};
+    blit.srcOffsets[0] = {static_cast<std::int32_t>(sx0),
+                          static_cast<std::int32_t>(p.output_h - sy_top), 0};
+    blit.srcOffsets[1] = {static_cast<std::int32_t>(sx1),
+                          static_cast<std::int32_t>(p.output_h - sy_bot), 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[0] = {0, 0, 0};
-    blit.dstOffsets[1] = {slot.width, slot.height, 1};
+    blit.dstOffsets[0] = {static_cast<std::int32_t>(blit_rc.left),
+                          static_cast<std::int32_t>(blit_rc.top), 0};
+    blit.dstOffsets[1] = {static_cast<std::int32_t>(blit_rc.right),
+                          static_cast<std::int32_t>(blit_rc.bottom), 1};
     vkCmdBlitImage(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.vk_image,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
 
@@ -2163,33 +2500,40 @@ void DCompVkPresenter::record_char_blit(nekomote_vk_rect char_surface_rect) noex
 void DCompVkPresenter::record_ui_blit(nekomote_vk_rect ui_dirty_rect) noexcept
 {
     auto& p = *impl_;
-    if (!p.recording || !p.layered_recording || p.ui_slot.vk_image == VK_NULL_HANDLE)
+    if (!p.recording || !p.layered_recording)
+        return;
+    p.output_dirty_by_ui_rc =
+        union_win_rect(p.output_dirty_by_ui_rc, clamp_win_rect(ui_dirty_rect, p.output_w, p.output_h));
+    if (p.frame_ui_slot_idx >= kUiSlotCount)
+        return;
+    Impl::SharedSlot& us = p.ui_slots[p.frame_ui_slot_idx];
+    if (us.vk_image == VK_NULL_HANDLE)
         return;
 
-    const RECT ur = clamp_win_rect(ui_dirty_rect, p.output_w, p.output_h);
-    if (!rect_nonempty(ur))
+    const RECT rc =
+        clamp_win_rect(ui_dirty_rect, std::min(p.output_w, us.width), std::min(p.output_h, us.height));
+    if (!rect_nonempty(rc))
         return;
 
     record_barrier(p.commands, p.output_image, p.output_layout,
                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    record_barrier(p.commands, p.ui_slot.vk_image, VK_IMAGE_LAYOUT_UNDEFINED,
+    record_barrier(p.commands, us.vk_image, VK_IMAGE_LAYOUT_UNDEFINED,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
 
     VkImageBlit blit{};
     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[0] = {static_cast<std::int32_t>(ur.left),
-                          static_cast<std::int32_t>(p.output_h - ur.top), 0};
-    blit.srcOffsets[1] = {static_cast<std::int32_t>(ur.right),
-                          static_cast<std::int32_t>(p.output_h - ur.bottom), 1};
+    blit.srcOffsets[0] = {static_cast<std::int32_t>(rc.left),
+                          static_cast<std::int32_t>(p.output_h - rc.top), 0};
+    blit.srcOffsets[1] = {static_cast<std::int32_t>(rc.right),
+                          static_cast<std::int32_t>(p.output_h - rc.bottom), 1};
     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[0] = {static_cast<std::int32_t>(ur.left), static_cast<std::int32_t>(ur.top), 0};
-    blit.dstOffsets[1] = {static_cast<std::int32_t>(ur.right),
-                          static_cast<std::int32_t>(ur.bottom), 1};
-    vkCmdBlitImage(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   p.ui_slot.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
-                   VK_FILTER_NEAREST);
+    blit.dstOffsets[0] = {static_cast<std::int32_t>(rc.left), static_cast<std::int32_t>(rc.top), 0};
+    blit.dstOffsets[1] = {static_cast<std::int32_t>(rc.right),
+                          static_cast<std::int32_t>(rc.bottom), 1};
+    vkCmdBlitImage(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, us.vk_image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
 
-    record_barrier(p.commands, p.ui_slot.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    record_barrier(p.commands, us.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    VK_IMAGE_LAYOUT_GENERAL);
     record_barrier(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -2200,87 +2544,103 @@ void DCompVkPresenter::record_ui_blit(nekomote_vk_rect ui_dirty_rect) noexcept
 int DCompVkPresenter::present_layered(const nekomote_vk_layer_plan& plan) noexcept
 {
     auto& p = *impl_;
-    const bool any_dcomp_action =
-        (plan.bg_dirty != 0 || plan.char_dirty != 0 || plan.ui_dirty != 0);
-    if (!any_dcomp_action && !p.recording)
+    if (plan.frame_dirty == 0 && !p.recording)
         return 0;
 
+    const bool touched_shared =
+        p.frame_used_bg_slot || p.frame_used_char_slot || p.frame_used_ui_slot;
     std::uint64_t wait_d3d_val = 0;
-    const bool signal_bridge =
-        (p.frame_used_bg_slot || p.frame_used_char_slot || p.frame_used_ui_slot);
-    if (signal_bridge)
+    if (touched_shared)
     {
         std::lock_guard<std::mutex> lock(p.present_mutex_);
         if (p.frame_used_bg_slot)
-            wait_d3d_val = std::max(wait_d3d_val, p.bg_slot.d3d_done_value);
+            wait_d3d_val = std::max(wait_d3d_val, p.bg_slots[p.frame_bg_slot_idx].d3d_done_value);
         if (p.frame_used_char_slot)
+        {
             wait_d3d_val =
                 std::max(wait_d3d_val, p.char_slots[p.frame_char_slot_idx].d3d_done_value);
+        }
         if (p.frame_used_ui_slot)
-            wait_d3d_val = std::max(wait_d3d_val, p.ui_slot.d3d_done_value);
+            wait_d3d_val = std::max(wait_d3d_val, p.ui_slots[p.frame_ui_slot_idx].d3d_done_value);
     }
 
     std::uint64_t vk_done_val = 0;
     if (p.recording)
     {
-        if (!p.submit_recorded_commands(signal_bridge, wait_d3d_val, &vk_done_val))
+        if (!p.submit_recorded_commands(touched_shared, wait_d3d_val, &vk_done_val))
             return -1;
     }
 
-    if (!any_dcomp_action || !p.present_worker_started)
+    if (plan.frame_dirty == 0 || !p.present_worker_started)
         return 0;
 
     {
         std::lock_guard<std::mutex> lock(p.present_mutex_);
         Impl::PresentJob& q = p.queued_job_;
+        q.is_legacy = false;
+        if (vk_done_val > 0)
+            q.vk_done_val = std::max(q.vk_done_val, vk_done_val);
+
         if (plan.bg_dirty != 0)
         {
-            if (q.valid && q.has_bg && !q.bg_transparent_empty && plan.bg_transparent_empty != 0)
-                p.bg_slot.busy_in_present = false;
+            if (q.bg_slot_idx >= 0 && static_cast<std::size_t>(q.bg_slot_idx) < kBgSlotCount)
+                p.bg_slots[static_cast<std::size_t>(q.bg_slot_idx)].busy_in_present = false;
             q.has_bg = true;
             q.bg_transparent_empty = (plan.bg_transparent_empty != 0);
-            if (!q.bg_transparent_empty && p.frame_used_bg_slot)
-                p.bg_slot.busy_in_present = true;
+            if (p.frame_used_bg_slot)
+            {
+                p.bg_slots[p.frame_bg_slot_idx].busy_in_present = true;
+                q.bg_slot_idx = static_cast<int>(p.frame_bg_slot_idx);
+            }
+            else
+            {
+                q.bg_slot_idx = -1;
+            }
         }
 
         if (plan.char_dirty != 0)
         {
-            const bool coalescing_prev = (q.valid && q.has_char && q.char_visible);
-            const RECT prev_dirty = coalescing_prev ? q.char_dirty_rect : RECT{0, 0, 0, 0};
-            if (coalescing_prev && q.char_slot >= 0)
-                p.char_slots[static_cast<std::size_t>(q.char_slot)].busy_in_present = false;
-
+            const bool coalescing_char = q.valid && q.has_char && q.char_visible;
+            const RECT prev_copy = coalescing_char ? q.char_copy_union : RECT{0, 0, 0, 0};
+            const RECT prev_dirty = coalescing_char ? q.char_dirty_union : RECT{0, 0, 0, 0};
+            if (q.char_slot_idx >= 0 &&
+                static_cast<std::size_t>(q.char_slot_idx) < kCharSlotCount)
+            {
+                p.char_slots[static_cast<std::size_t>(q.char_slot_idx)].busy_in_present = false;
+            }
             q.has_char = true;
-            q.char_visible = (plan.char_visible != 0 && p.frame_used_char_slot);
-            if (q.char_visible)
+            q.char_visible = (plan.char_visible != 0);
+            if (q.char_visible && p.frame_used_char_slot)
             {
                 p.char_slots[p.frame_char_slot_idx].busy_in_present = true;
-                q.char_slot = static_cast<int>(p.frame_char_slot_idx);
-                q.char_surface_rect = clamp_win_rect(plan.char_surface_rect, p.output_w, p.output_h);
-                const int cw = q.char_surface_rect.right - q.char_surface_rect.left;
-                const int ch = q.char_surface_rect.bottom - q.char_surface_rect.top;
-                const RECT cur_union = clamp_win_rect(plan.char_dirty_rect, cw, ch);
-                q.char_dirty_rect = union_win_rect(prev_dirty, cur_union);
-                if (coalescing_prev)
+                q.char_slot_idx = static_cast<int>(p.frame_char_slot_idx);
+                RECT cur_du =
+                    clamp_win_rect(plan.char_dirty_rect, p.char_swap_w, p.char_swap_h);
+                if (!rect_nonempty(cur_du))
+                    cur_du = {0, 0, static_cast<LONG>(p.char_swap_w),
+                              static_cast<LONG>(p.char_swap_h)};
+                q.char_copy_union = union_win_rect(prev_copy, p.frame_char_modified_rc);
+                q.char_dirty_union = union_win_rect(prev_dirty, cur_du);
+                if (coalescing_char)
                 {
-                    // 若前一帧尚未被工作线程消费，合并为单个外接矩形以严格保证 Present1 不重叠不变量。
-                    q.char_dirty_rects[0] = q.char_dirty_rect;
+                    q.char_dirty_rects[0] = q.char_dirty_union;
                     q.char_dirty_rect_count = 1U;
                 }
                 else
                 {
                     std::size_t out_n = 0;
-                    const int32_t in_n = std::clamp<int32_t>(
-                        plan.char_dirty_rect_count, 0, NEKOMOTE_VK_MAX_DIRTY_RECTS);
+                    const int32_t in_n = std::clamp<int32_t>(plan.char_dirty_rect_count, 0,
+                                                             NEKOMOTE_VK_MAX_DIRTY_RECTS);
                     for (int32_t ri = 0; ri < in_n; ++ri)
                     {
-                        const RECT cr = clamp_win_rect(plan.char_dirty_rects[ri], cw, ch);
+                        const RECT cr = clamp_win_rect(plan.char_dirty_rects[ri], p.char_swap_w,
+                                                       p.char_swap_h);
                         if (rect_nonempty(cr))
                             q.char_dirty_rects[out_n++] = cr;
                     }
                     if (out_n == 0)
                     {
-                        q.char_dirty_rects[0] = q.char_dirty_rect;
+                        q.char_dirty_rects[0] = q.char_dirty_union;
                         out_n = 1U;
                     }
                     q.char_dirty_rect_count = out_n;
@@ -2288,35 +2648,30 @@ int DCompVkPresenter::present_layered(const nekomote_vk_layer_plan& plan) noexce
             }
             else
             {
-                q.char_slot = -1;
-                q.char_dirty_rect = {};
-                q.char_dirty_rect_count = 0;
+                q.char_slot_idx = -1;
             }
         }
 
         if (plan.ui_dirty != 0)
         {
-            if (q.valid && q.has_ui && q.ui_visible && plan.ui_visible == 0)
-                p.ui_slot.busy_in_present = false;
-            const RECT prev_ui_dirty =
-                (q.valid && q.has_ui && q.ui_visible) ? q.ui_dirty_rect : RECT{0, 0, 0, 0};
+            if (q.ui_slot_idx >= 0 && static_cast<std::size_t>(q.ui_slot_idx) < kUiSlotCount)
+                p.ui_slots[static_cast<std::size_t>(q.ui_slot_idx)].busy_in_present = false;
             q.has_ui = true;
-            q.ui_visible = (plan.ui_visible != 0 && p.frame_used_ui_slot);
-            if (q.ui_visible)
+            q.ui_visible = (plan.ui_visible != 0);
+            q.ui_interacting = (plan.ui_interacting != 0);
+            if (q.ui_visible && p.frame_used_ui_slot)
             {
-                p.ui_slot.busy_in_present = true;
-                q.ui_dirty_rect = union_win_rect(
-                    prev_ui_dirty, clamp_win_rect(plan.ui_dirty_rect, p.output_w, p.output_h));
+                p.ui_slots[p.frame_ui_slot_idx].busy_in_present = true;
+                q.ui_slot_idx = static_cast<int>(p.frame_ui_slot_idx);
+                q.ui_dirty_rect = clamp_win_rect(plan.ui_dirty_rect, p.output_w, p.output_h);
                 q.ui_live_bounds = clamp_win_rect(plan.ui_live_bounds, p.output_w, p.output_h);
             }
             else
             {
-                q.ui_dirty_rect = {};
-                q.ui_live_bounds = {};
+                q.ui_slot_idx = -1;
             }
         }
 
-        q.vk_done_val = std::max(q.vk_done_val, vk_done_val);
         q.valid = true;
     }
     p.present_cv_.notify_one();
@@ -2333,7 +2688,7 @@ bool DCompVkPresenter::begin_frame(int width, int height, bool present,
         return false;
     if (!p.ensure_output_image(width, height))
         return false;
-    if (present && !p.ensure_char_swapchain_and_slots(width, height))
+    if (present && !p.ensure_legacy_swapchain(width, height))
         return false;
 
     if (vkResetCommandBuffer(p.commands, 0) != VK_SUCCESS)
@@ -2371,19 +2726,23 @@ int DCompVkPresenter::present() noexcept
 
     const bool want_present = p.legacy_present_frame;
     p.legacy_present_frame = false;
-    std::size_t slot_idx = 0;
     std::uint64_t wait_d3d_val = 0;
     if (want_present && p.recording)
     {
-        slot_idx = p.acquire_free_char_slot();
-        Impl::SharedSlot& slot = p.char_slots[slot_idx];
+        bool busy = false;
         {
             std::lock_guard<std::mutex> lock(p.present_mutex_);
-            wait_d3d_val = slot.d3d_done_value;
+            busy = p.legacy_slot.busy_in_present;
+        }
+        if (busy)
+            p.drain_present_worker();
+        {
+            std::lock_guard<std::mutex> lock(p.present_mutex_);
+            wait_d3d_val = p.legacy_slot.d3d_done_value;
         }
         record_barrier(p.commands, p.output_image, p.output_layout,
                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        record_barrier(p.commands, slot.vk_image, VK_IMAGE_LAYOUT_UNDEFINED,
+        record_barrier(p.commands, p.legacy_slot.vk_image, VK_IMAGE_LAYOUT_UNDEFINED,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT);
 
@@ -2392,12 +2751,12 @@ int DCompVkPresenter::present() noexcept
         blit.srcOffsets[0] = {0, p.output_h, 0};
         blit.srcOffsets[1] = {p.output_w, 0, 1};
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.dstOffsets[1] = {slot.width, slot.height, 1};
+        blit.dstOffsets[1] = {p.legacy_slot.width, p.legacy_slot.height, 1};
         vkCmdBlitImage(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       slot.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                       p.legacy_slot.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                        VK_FILTER_NEAREST);
 
-        record_barrier(p.commands, slot.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        record_barrier(p.commands, p.legacy_slot.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        VK_IMAGE_LAYOUT_GENERAL);
         record_barrier(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -2413,17 +2772,10 @@ int DCompVkPresenter::present() noexcept
     {
         std::lock_guard<std::mutex> lock(p.present_mutex_);
         p.clear_queued_job_locked();
-        p.char_slots[slot_idx].busy_in_present = true;
+        p.legacy_slot.busy_in_present = true;
         p.queued_job_.valid = true;
+        p.queued_job_.is_legacy = true;
         p.queued_job_.vk_done_val = vk_done_val;
-        p.queued_job_.has_char = true;
-        p.queued_job_.char_visible = true;
-        p.queued_job_.char_slot = static_cast<int>(slot_idx);
-        p.queued_job_.char_surface_rect = {0, 0, static_cast<LONG>(p.char_swap_w),
-                                           static_cast<LONG>(p.char_swap_h)};
-        p.queued_job_.char_dirty_rect = p.queued_job_.char_surface_rect;
-        p.queued_job_.char_dirty_rects[0] = p.queued_job_.char_surface_rect;
-        p.queued_job_.char_dirty_rect_count = 1U;
     }
     p.present_cv_.notify_one();
     return prev_err > 0 ? 1 : 0;

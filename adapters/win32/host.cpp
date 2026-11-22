@@ -1030,10 +1030,43 @@ class InputShieldWorker
         bool dcomp_ready = false;
         if (hwnd)
         {
-            if (SUCCEEDED(::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                              D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-                                              D3D11_SDK_VERSION, &d3d, nullptr, &d3d_ctx)) &&
-                d3d && d3d_ctx &&
+            IDXGIAdapter1* display_adapter = nullptr;
+            IDXGIFactory1* dxgi_factory = nullptr;
+            if (SUCCEEDED(::CreateDXGIFactory1(__uuidof(IDXGIFactory1),
+                                               reinterpret_cast<void**>(&dxgi_factory))) &&
+                dxgi_factory)
+            {
+                // 优先选择直连物理显示输出的显卡（混合显卡本上即核显）承载 96x96 输入拦截面，避免额外跨卡合成纹理。
+                for (UINT ai = 0;; ++ai)
+                {
+                    IDXGIAdapter1* cand = nullptr;
+                    if (dxgi_factory->EnumAdapters1(ai, &cand) != S_OK)
+                        break;
+                    DXGI_ADAPTER_DESC1 desc{};
+                    IDXGIOutput* out0 = nullptr;
+                    const bool has_output =
+                        SUCCEEDED(cand->GetDesc1(&desc)) &&
+                        (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+                        cand->EnumOutputs(0, &out0) == S_OK && out0 != nullptr;
+                    if (out0)
+                        out0->Release();
+                    if (has_output)
+                    {
+                        display_adapter = cand;
+                        break;
+                    }
+                    cand->Release();
+                }
+                dxgi_factory->Release();
+            }
+            const HRESULT d3d_hr = ::D3D11CreateDevice(
+                display_adapter,
+                display_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &d3d, nullptr,
+                &d3d_ctx);
+            if (display_adapter)
+                display_adapter->Release();
+            if (SUCCEEDED(d3d_hr) && d3d && d3d_ctx &&
                 SUCCEEDED(d3d->QueryInterface(__uuidof(IDXGIDevice),
                                               reinterpret_cast<void**>(&dxgi))) &&
                 dxgi &&
@@ -1628,6 +1661,9 @@ class Host::Impl
     bool interactive_button_held_ = false;
     bool mascot_transparent_input_ = false;
     bool force_vk_layer_refresh_ = true;
+    std::atomic<bool> external_movesize_active_{false};
+    std::atomic<HWND> external_movesize_hwnd_{nullptr};
+    std::atomic<uint64_t> external_movesize_start_ms_{0};
     int last_character_index_ = -1;
     POINT last_polled_cursor_{-32000, -32000};
 
@@ -1917,7 +1953,32 @@ void CALLBACK Host::Impl::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, 
                                          DWORD) noexcept
 {
     Impl* self = active_instance_;
-    if (!self || self->options_.mode != HostMode::wallpaper)
+    if (!self)
+        return;
+
+    if (event == EVENT_SYSTEM_MOVESIZESTART)
+    {
+        // 外部桌面窗口进入拖动/缩放模态循环：立即收起拦截窗并降低壁纸后台帧率抢占，把核显合成带宽让给窗口拖动。
+        self->external_movesize_hwnd_.store(hwnd, std::memory_order_relaxed);
+        self->external_movesize_start_ms_.store(timestamp_ms(), std::memory_order_relaxed);
+        self->external_movesize_active_.store(true, std::memory_order_relaxed);
+        if (self->options_.mode == HostMode::wallpaper)
+            self->input_shield_.hide();
+        return;
+    }
+    if (event == EVENT_SYSTEM_MOVESIZEEND)
+    {
+        self->external_movesize_active_.store(false, std::memory_order_relaxed);
+        self->external_movesize_hwnd_.store(nullptr, std::memory_order_relaxed);
+        if (self->options_.mode == HostMode::wallpaper)
+        {
+            self->occlusion_dirty_ = true;
+            self->input_shield_.request_cover_rescan();
+        }
+        return;
+    }
+
+    if (self->options_.mode != HostMode::wallpaper)
         return;
 
     if (event == EVENT_SYSTEM_MINIMIZESTART)
@@ -1936,8 +1997,13 @@ void CALLBACK Host::Impl::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, 
         self->input_shield_.request_cover_rescan();
         return;
     }
-    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MOVESIZEEND)
+    if (event == EVENT_SYSTEM_FOREGROUND)
     {
+        if (((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) &&
+            ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0))
+        {
+            self->external_movesize_active_.store(false, std::memory_order_relaxed);
+        }
         self->occlusion_dirty_ = true;
         self->input_shield_.request_cover_rescan();
     }
@@ -1945,9 +2011,9 @@ void CALLBACK Host::Impl::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, 
 
 void Host::Impl::install_occlusion_hooks() noexcept
 {
-    if (options_.mode != HostMode::wallpaper || options_.frames != 0 || !options_.capture.empty())
+    if (options_.frames != 0 || !options_.capture.empty())
         return;
-    // 仅挂接极低频系统级焦点/拖拽结束/最小化事件；严禁挂接 EVENT_OBJECT_LOCATIONCHANGE 等对象级全局钩子，
+    // 仅挂接极低频系统级焦点/窗口拖动起止/最小化事件；严禁挂接 EVENT_OBJECT_LOCATIONCHANGE 等对象级全局钩子，
     // 否则每次硬件鼠标移动 (OBJID_CURSOR) 都会触发上千次 win32k 内核跨进程回调与 DWM 抢占造成独显与音频卡顿。
     constexpr DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
     sys_event_hook_ = ::SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
@@ -3078,9 +3144,48 @@ void Host::Impl::flush_coalesced_pointer()
     {
         return;
     }
+
+    const bool lbutton_down = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    const bool rbutton_down = (::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    if (external_movesize_active_.load(std::memory_order_relaxed))
+    {
+        const HWND mhw = external_movesize_hwnd_.load(std::memory_order_relaxed);
+        const uint64_t elapsed =
+            timestamp_ms() - external_movesize_start_ms_.load(std::memory_order_relaxed);
+        if ((mhw && !::IsWindow(mhw)) || (!lbutton_down && !rbutton_down && elapsed > 6000U))
+        {
+            external_movesize_active_.store(false, std::memory_order_relaxed);
+            external_movesize_hwnd_.store(nullptr, std::memory_order_relaxed);
+        }
+    }
+
     POINT pt{};
     if (!::GetCursorPos(&pt))
         return;
+
+    const bool movesize = external_movesize_active_.load(std::memory_order_relaxed);
+    const bool external_drag = !interactive_button_held_ && !input_shield_.is_button_held() &&
+                               (movesize || lbutton_down || rbutton_down);
+    if (external_drag)
+    {
+        // 拖动外部应用窗口、桌面框选或按住非壁纸控件移动鼠标期间：不更新视线跟随也不唤醒高精度交互重绘，
+        // 松开鼠标后下一帧因 last_polled_cursor_ 未变而自动无缝补齐最新光标位置。
+        if (options_.mode == HostMode::wallpaper)
+        {
+            if (movesize || !input_shield_.is_visible())
+                input_shield_.hide();
+        }
+        else if (options_.mode == HostMode::mascot)
+        {
+            const bool inside_mon = pt.x >= output_.x && pt.x < output_.x + width_ &&
+                                    pt.y >= output_.y && pt.y < output_.y + height_;
+            if (inside_mon)
+                update_mascot_click_through(static_cast<double>(pt.x - output_.x),
+                                            static_cast<double>(pt.y - output_.y));
+        }
+        return;
+    }
+
     if (pt.x == last_polled_cursor_.x && pt.y == last_polled_cursor_.y)
         return;
 
@@ -3406,40 +3511,48 @@ void Host::Impl::render()
               "prepare layered Vulkan wallpaper");
         force_vk_layer_refresh_ = false;
 
-        if (plan.bg_dirty != 0 || plan.char_dirty != 0 || plan.ui_dirty != 0)
+        if (plan.frame_dirty != 0)
         {
-            nekomote_vk_target target{};
-            if (!vk_presenter_.begin_layered_frame(width_, height_, plan, &target))
+            const bool need_vk =
+                (plan.bg_dirty != 0 && plan.bg_transparent_empty == 0) ||
+                (plan.char_dirty != 0 && plan.char_visible != 0) ||
+                (plan.ui_dirty != 0 && plan.ui_visible != 0);
+            if (need_vk)
             {
-                force_vk_layer_refresh_ = true;
-                if (live_mode)
+                nekomote_vk_target target{};
+                if (!vk_presenter_.begin_layered_frame(width_, height_, plan, &target))
                 {
-                    recover_desktop_or_graphics(false);
-                    next_frame_ = Clock::now() + std::chrono::milliseconds(100);
-                    return;
+                    force_vk_layer_refresh_ = true;
+                    if (live_mode)
+                    {
+                        recover_desktop_or_graphics(false);
+                        next_frame_ = Clock::now() + std::chrono::milliseconds(100);
+                        return;
+                    }
+                    throw std::runtime_error("cannot begin layered Vulkan frame");
                 }
-                throw std::runtime_error("cannot begin layered Vulkan frame");
-            }
 
-            if (plan.bg_dirty != 0 && plan.bg_transparent_empty == 0)
-            {
-                check(nekomote_wallpaper_record_vk_bg(wallpaper_, target),
-                      "record Vulkan background");
-                vk_presenter_.record_bg_blit();
-            }
-            if (plan.char_dirty != 0 && plan.char_visible != 0)
-            {
-                vk_presenter_.record_prepare_char_backdrop(plan.char_surface_rect);
-                check(nekomote_wallpaper_record_vk_char(wallpaper_, target),
-                      "record Vulkan character");
-                vk_presenter_.record_char_blit(plan.char_surface_rect);
-            }
-            if (plan.ui_dirty != 0 && plan.ui_visible != 0)
-            {
-                vk_presenter_.record_clear_rect(plan.ui_dirty_rect);
-                check(nekomote_wallpaper_record_vk_ui(wallpaper_, target, plan.ui_dirty_rect),
-                      "record Vulkan UI");
-                vk_presenter_.record_ui_blit(plan.ui_dirty_rect);
+                if (plan.bg_dirty != 0 && plan.bg_transparent_empty == 0)
+                {
+                    check(nekomote_wallpaper_record_vk_bg(wallpaper_, target),
+                          "record Vulkan background");
+                    vk_presenter_.record_bg_blit();
+                }
+                if (plan.char_dirty != 0 && plan.char_visible != 0)
+                {
+                    vk_presenter_.record_prepare_char_backdrop(plan.char_backdrop_rect);
+                    check(nekomote_wallpaper_record_vk_char(wallpaper_, target),
+                          "record Vulkan character");
+                    vk_presenter_.record_char_blit(plan.char_surface_rect,
+                                                   plan.char_dirty_rect);
+                }
+                if (plan.ui_dirty != 0 && plan.ui_visible != 0)
+                {
+                    vk_presenter_.record_clear_rect(plan.ui_dirty_rect);
+                    check(nekomote_wallpaper_record_vk_ui(wallpaper_, target, plan.ui_dirty_rect),
+                          "record Vulkan UI");
+                    vk_presenter_.record_ui_blit(plan.ui_dirty_rect);
+                }
             }
 
             if (vk_presenter_.present_layered(plan) < 0)
@@ -3510,8 +3623,14 @@ void Host::Impl::render()
         throw std::runtime_error("invalid wallpaper FPS limit");
     // 桌面合成受目标显示器物理刷新率限制；选择“无限制”(fps==0) 时在正式壁纸模式下对齐目标屏幕刷新率（如 180Hz），
     // 避免独显无意义渲染数百帧丢弃画面而打满跨显卡 PCIe DMA 带宽并拉高驱动 DPC 导致鼠标与音频卡顿。
-    const int effective_fps =
+    int effective_fps =
         (fps > 0) ? fps : (live_mode ? std::max(output_.refresh_hz, 60) : 0);
+    if (live_mode && external_movesize_active_.load(std::memory_order_relaxed) &&
+        !interactive_button_held_ && !input_shield_.is_button_held())
+    {
+        if (effective_fps == 0 || effective_fps > 20)
+            effective_fps = 20;
+    }
     if (effective_fps > 0)
     {
         const auto period = std::chrono::duration_cast<Clock::duration>(

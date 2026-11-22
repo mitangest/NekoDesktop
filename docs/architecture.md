@@ -105,9 +105,9 @@ sequenceDiagram
 
 ### 4.2 Vulkan 1.4 -> DirectComposition 零重定向跨卡呈现、全屏遮挡暂停与实时音频保护
 - **三层 DirectComposition 异步增量跨卡呈现（`DCompVkPresenter`）**：在混合显卡笔记本（如 NVIDIA Optimus 独显渲染、AMD 核显驱动高刷主屏 DWM）场景下，摒弃传统 `VK_KHR_win32_surface` 与 `WS_EX_LAYERED` 重定向表面，通过 `VK_KHR_external_memory_win32` + 双单向硬件时间轴围栏（`vk_to_d3d` / `d3d_to_vk`）与独立 `PresentWorker` 线程驱动三层 DirectComposition 视觉树：
-  1. `bg_visual`（`IDCompositionSurface`）：静态壁纸背景仅在首次加载或切换渐变时上传，稳态 **`0 FPS`** 驻留，零 Vulkan 重采样与零 PCIe 传输；
-  2. `char_visual`（紧凑角色交换链，`64px` 桶对齐 3 缓冲 `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`）：壁纸模式下在独显端维护 `bg_cache_image` 静态底图缓存并启用 `DXGI_ALPHA_MODE_IGNORE`（不透明底图内联，触发 DWM 前向遮挡剔除，免除核显对底层 `bg_visual` 的采样与 Alpha 混合；桌宠透明模式自动使用 `DXGI_ALPHA_MODE_PREMULTIPLIED`）；CPU 端按独立蒙版追踪几何变化并通过 `32×32` 瓦片网格游程合并生成最多 12 个严格两两不重叠（Zero-Overlap）的脏矩形传入 `IDXGISwapChain1::Present1(pDirtyRects)`，同时在互动/反应/语音期使用 `0.04 px` 超高精度满帧率阈值、非互动静置待机期使用 `0.50 px` 半像素感知阈值（眨眼/飘发/鼠标移动瞬间零延迟满 `180 Hz` 响应），将 `180 Hz` 混合显卡下的 `dwm.exe` 核显合成负载压降至紧贴空载桌面基线；
-  3. `ui_visual`（`IDCompositionVirtualSurface` + `SetClip` + `Trim`）：通过 `IDCompositionVisual::SetClip` 将稀疏虚拟表面严格硬件裁剪在 `32px` 对齐的真实控件包围盒内（消除全屏透明表面对下方角色层的重叠过绘制），仅在控件交互或 `4 Hz` FPS 数值变化时增量重绘局部脏矩形。
+  1. `bg_visual`（`IDCompositionSurface` + 双槽异步缓冲）：静态壁纸背景仅在首次加载或切换渐变时上传，稳态 **`0 FPS`** 驻留，零 Vulkan 重采样与零 PCIe 传输；
+  2. `char_visual`（**双档无闪烁原子交换链**：稳态 `64px` 整数对齐紧凑 `DXGI_ALPHA_MODE_IGNORE` 底图内联 <-> 拖拽期全画布 `{0, 0, w, h}` 零偏移锁定）：任意已绑定交换链在其生命周期内**永不二次调用 `SetOffsetX/Y`**（彻底消除 DXGI Flip 队列与 DirectComposition 视觉偏移跨通道异步竞争造成的底图剪切扭曲及核显 4-tap 双线性滤波放大）；拖拽起止通过保留 `retired_char_swapchain` 直至新交换链完成首帧 `Present(0, 0)` 后在单次 `Commit()` 中原子提交 `SetOffset + SetContent` 无缝切换。CPU 端按独立蒙版追踪几何变化，采用施密特双阈值同相复位门控（静置触发 `0.50 px` / 同批收纳 `0.04 px`，互动/反应/语音期 `0.04 px` 满 `180 Hz`）并通过 `32×32` 瓦片网格游程合并生成最多 12 个严格两两不重叠（Zero-Overlap）的脏矩形传入 `IDXGISwapChain1::Present1(pDirtyRects)`；
+  3. `ui_visual`（双槽异步 `IDCompositionVirtualSurface` + 交互期免 `Trim` 滞回 `SetClip`）：平时通过 `32px` 对齐硬件 `SetClip` 消除全屏透明层重叠过绘制；拖拽侧边栏或浮动按钮期间切换为 `256px` 桶 `+128px` 滞回裁剪并暂停调用虚拟页表 `Trim`，静止后再按需回收物理页；同时在系统发生外部窗口拖拽（`EVENT_SYSTEM_MOVESIZESTART / END`）期间自动跳过无效后台视线重绘并节流至 `20 FPS`，保持独显全程处于 `P8` 低功耗态。
 - **智能遮挡暂停**：结合低频系统级 `SetWinEventHook`（仅监听焦点切换、拖拽结束与最小化起止 `EVENT_SYSTEM_MINIMIZESTART`）+ `300 ms` 轻量轮询、`DWMWA_CLOAKED`（排除虚拟桌面或后台 UWP 挂起窗口）与 `SHQueryUserNotificationState`（识别独占全屏 D3D/Vulkan 游戏），并白名单排除任务栏托盘菜单与系统飞出层。一旦目标屏幕被完全遮挡：
   1. 立即暂停动画推进、GPU 渲染与 `WASAPI` 音频流（CPU / GPU 占用归零）；
   2. 开启主线程 Windows 11 `EcoQoS`（`ThreadPowerThrottling`）能效模式；当遮挡窗口最小化或切回桌面瞬间零防抖立即恢复。

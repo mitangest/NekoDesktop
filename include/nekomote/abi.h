@@ -511,18 +511,21 @@ extern "C"
 
     typedef struct nekomote_vk_layer_plan
     {
+        int32_t frame_dirty;
         int32_t bg_dirty;
         int32_t bg_transparent_empty;
 
         int32_t char_dirty;
         int32_t char_visible;
         nekomote_vk_rect char_surface_rect;
+        nekomote_vk_rect char_backdrop_rect;
         nekomote_vk_rect char_dirty_rect;
         int32_t char_dirty_rect_count;
         nekomote_vk_rect char_dirty_rects[NEKOMOTE_VK_MAX_DIRTY_RECTS];
 
         int32_t ui_dirty;
         int32_t ui_visible;
+        int32_t ui_interacting;
         nekomote_vk_rect ui_dirty_rect;
         nekomote_vk_rect ui_live_bounds;
     } nekomote_vk_layer_plan;

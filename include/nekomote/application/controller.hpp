@@ -176,6 +176,10 @@ class WallpaperController
     void pointer_move(Vec2 position, PointerTime now = std::chrono::steady_clock::now());
     void pointer_release(Vec2 position, PointerTime now = std::chrono::steady_clock::now());
     void cancel_pointer_gesture() noexcept;
+    bool is_dragging() const noexcept
+    {
+        return pointer_pressed_ && pointer_moved_;
+    }
     void zoom_at(Vec2 position, double wheel_steps);
     void pointer_enter(Vec2 position);
     void pointer_leave();

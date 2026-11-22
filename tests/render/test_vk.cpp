@@ -1300,4 +1300,198 @@ TEST_CASE("Vulkan wallpaper rapid character switching and audio retirement stays
     f.host.wait_ready();
     REQUIRE(f.host.validation_errors == 0);
 }
+
+TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-overlapping and monotonic",
+          "[gpu][vulkan][abi][layered]")
+{
+    namespace fs = std::filesystem;
+    const fs::path fixtures = fs::path(__FILE__).parent_path().parent_path() / "fixtures";
+    REQUIRE(fs::exists(fixtures / "minimal.json"));
+
+    const fs::path tmp =
+        fs::temp_directory_path() /
+        ("nekomote-vk-layered-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct TmpCleanup
+    {
+        fs::path dir;
+        ~TmpCleanup()
+        {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{tmp};
+    REQUIRE(fs::create_directories(tmp));
+
+    auto imported =
+        asset_io::import_emote({fixtures / "minimal.json", fixtures / "minimal.resx.json", fixtures, {}});
+    REQUIRE(imported.ok);
+    auto& native = imported.asset;
+    for (auto& part : native.parts)
+        for (auto& layer : part.layers)
+            layer.inherit_mask = 0x20007fc;
+    native.base_group = "body_parts";
+    native.base_motion = "torso";
+    model::Timeline idle;
+    idle.label = "idle";
+    idle.loop_begin = 0;
+    idle.loop_end = 30;
+    idle.tracks.push_back(
+        {"move_UD",
+         {{0, 2, {model::FieldState::Value, 0.f}, {model::FieldState::Value, 0.f}},
+          {30, 0, {}, {}}}});
+    native.timelines.push_back(idle);
+    REQUIRE(asset_io::write_bundle(imported, fixtures, tmp / "model").empty());
+    {
+        std::ofstream out(tmp / "session.nks.json");
+        out << R"({"schema":"nekomote.session","version":1,"session":{"model":"synthetic","idle_timeline":"idle","talk_max":5,"interaction":{"eye":null,"regions":{"bust":null,"eye":null,"face":null,"head":null,"pant":null}},"reactions":[]}})";
+    }
+
+    Fixture f;
+    auto ctx = f.host.context();
+    nekomote_vk_device_context cctx{
+        ctx.instance,       ctx.physical_device,       ctx.device,
+        ctx.graphics_queue, ctx.graphics_queue_family, static_cast<int32_t>(ctx.color_format)};
+    using Owner = std::unique_ptr<nekomote_wallpaper, decltype(&nekomote_wallpaper_destroy)>;
+    Owner wallpaper(nekomote_wallpaper_create_vk(cctx), nekomote_wallpaper_destroy);
+    struct WaitBeforeOwner
+    {
+        player::VkHost& host;
+        ~WaitBeforeOwner()
+        {
+            host.wait_noexcept();
+        }
+    } completion{f.host};
+    REQUIRE(wallpaper);
+    constexpr int kW = 512;
+    constexpr int kH = 384;
+    REQUIRE(nekomote_wallpaper_set_no_save(wallpaper.get(), 1) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_set_seed(wallpaper.get(), 0U) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_set_output_size(wallpaper.get(), kW, kH) == NEKOMOTE_OK);
+    const auto model_str = (tmp / "model/model.nkm").string();
+    const auto session_str = (tmp / "session.nks.json").string();
+    REQUIRE(nekomote_wallpaper_load_model(wallpaper.get(), model_str.c_str(),
+                                          session_str.c_str()) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_fit(wallpaper.get()) == NEKOMOTE_OK);
+
+    const auto verify_non_overlapping_char_rects = [&](const nekomote_vk_layer_plan& plan)
+    {
+        const int surf_w = plan.char_surface_rect.right - plan.char_surface_rect.left;
+        const int surf_h = plan.char_surface_rect.bottom - plan.char_surface_rect.top;
+        REQUIRE(surf_w > 0);
+        REQUIRE(surf_h > 0);
+        REQUIRE(plan.char_dirty_rect_count > 0);
+        REQUIRE(plan.char_dirty_rect_count <= NEKOMOTE_VK_MAX_DIRTY_RECTS);
+        for (int32_t i = 0; i < plan.char_dirty_rect_count; ++i)
+        {
+            const auto& r = plan.char_dirty_rects[i];
+            REQUIRE(r.left >= 0);
+            REQUIRE(r.top >= 0);
+            REQUIRE(r.right <= surf_w);
+            REQUIRE(r.bottom <= surf_h);
+            REQUIRE(r.right > r.left);
+            REQUIRE(r.bottom > r.top);
+            for (int32_t j = i + 1; j < plan.char_dirty_rect_count; ++j)
+            {
+                const auto& o = plan.char_dirty_rects[j];
+                const bool overlaps =
+                    (r.left < o.right && r.right > o.left && r.top < o.bottom && r.bottom > o.top);
+                REQUIRE_FALSE(overlaps);
+            }
+        }
+    };
+
+    // 首帧稳态刷新：校验紧凑整数对齐角色交换链（64px 对齐桶，小于整屏画布）。
+    f.host.wait_ready();
+    REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 180.0) == NEKOMOTE_OK);
+    nekomote_vk_layer_plan plan{};
+    REQUIRE(nekomote_wallpaper_prepare_vk_layers(wallpaper.get(), 1.0f / 180.0f, 1, &plan) ==
+            NEKOMOTE_OK);
+    REQUIRE(plan.frame_dirty == 1);
+    REQUIRE(plan.bg_dirty == 1);
+    REQUIRE(plan.char_dirty == 1);
+    REQUIRE(plan.char_visible == 1);
+    verify_non_overlapping_char_rects(plan);
+    const int initial_surf_w = plan.char_surface_rect.right - plan.char_surface_rect.left;
+    const int initial_surf_h = plan.char_surface_rect.bottom - plan.char_surface_rect.top;
+    REQUIRE((initial_surf_w < kW || initial_surf_h < kH));
+    {
+        const auto target = f.host.begin_frame(kW, kH, false);
+        const nekomote_vk_target abi_tgt{target.commands, target.image_view, kW, kH};
+        REQUIRE(nekomote_wallpaper_record_vk_bg(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
+        REQUIRE(nekomote_wallpaper_record_vk_char(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
+        f.host.present();
+    }
+
+    // 模拟 180Hz 匀速连续水平拖拽跨越多个 60Hz 作者帧边界：
+    // 校验触发拖拽阈值后平滑切换至全画布 {0, 0, kW, kH} 档位且拖拽全程交换链矩形 100% 恒定零跳变、
+    // 局部底图恢复区单调向右推进零回弹、Present1 脏瓦片严格两两不重叠。
+    double drag_x = 120.0;
+    const double drag_y = 192.0;
+    std::uint64_t ts_ms = 1000;
+    REQUIRE(nekomote_wallpaper_pointer_enter(wallpaper.get(), drag_x, drag_y) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_mouse_button(wallpaper.get(), 0, NEKOMOTE_MOUSE_PRESS, ts_ms) ==
+            NEKOMOTE_OK);
+
+    int drag_arena_frames = 0;
+    int prev_backdrop_right = 0;
+    for (int frame = 0; frame < 36; ++frame)
+    {
+        f.host.wait_ready();
+        drag_x += 5.0;
+        ts_ms += 5;
+        REQUIRE(nekomote_wallpaper_pointer_move(wallpaper.get(), drag_x, drag_y, ts_ms) ==
+                NEKOMOTE_OK);
+        REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 180.0) == NEKOMOTE_OK);
+        nekomote_vk_layer_plan step_plan{};
+        REQUIRE(nekomote_wallpaper_prepare_vk_layers(wallpaper.get(), 1.0f / 180.0f, 0,
+                                                     &step_plan) == NEKOMOTE_OK);
+        REQUIRE(step_plan.bg_dirty == 0);
+        REQUIRE(step_plan.char_visible == 1);
+        REQUIRE(step_plan.char_surface_rect.left == 0);
+        REQUIRE(step_plan.char_surface_rect.top == 0);
+        REQUIRE(step_plan.char_surface_rect.right == kW);
+        REQUIRE(step_plan.char_surface_rect.bottom == kH);
+        ++drag_arena_frames;
+        if (frame >= 2)
+        {
+            REQUIRE(step_plan.char_backdrop_rect.right >= prev_backdrop_right);
+        }
+        prev_backdrop_right = step_plan.char_backdrop_rect.right;
+        if (step_plan.char_dirty != 0)
+        {
+            verify_non_overlapping_char_rects(step_plan);
+            const auto target = f.host.begin_frame(kW, kH, false);
+            const nekomote_vk_target abi_tgt{target.commands, target.image_view, kW, kH};
+            REQUIRE(nekomote_wallpaper_record_vk_char(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
+            f.host.present();
+        }
+    }
+    REQUIRE(drag_arena_frames == 36);
+    REQUIRE(nekomote_wallpaper_mouse_button(wallpaper.get(), 0, NEKOMOTE_MOUSE_RELEASE,
+                                            ts_ms + 5) == NEKOMOTE_OK);
+
+    // 松手后等待 350ms 延迟回切窗口期结束，校验自动原子收缩回紧凑稳态档位。
+    std::this_thread::sleep_for(std::chrono::milliseconds(370));
+    f.host.wait_ready();
+    REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 180.0) == NEKOMOTE_OK);
+    nekomote_vk_layer_plan settle_plan{};
+    REQUIRE(nekomote_wallpaper_prepare_vk_layers(wallpaper.get(), 1.0f / 180.0f, 0,
+                                                 &settle_plan) == NEKOMOTE_OK);
+    REQUIRE(settle_plan.char_visible == 1);
+    REQUIRE(settle_plan.char_dirty == 1);
+    const int settled_w = settle_plan.char_surface_rect.right - settle_plan.char_surface_rect.left;
+    const int settled_h = settle_plan.char_surface_rect.bottom - settle_plan.char_surface_rect.top;
+    REQUIRE((settled_w < kW || settled_h < kH));
+    verify_non_overlapping_char_rects(settle_plan);
+    {
+        const auto target = f.host.begin_frame(kW, kH, false);
+        const nekomote_vk_target abi_tgt{target.commands, target.image_view, kW, kH};
+        REQUIRE(nekomote_wallpaper_record_vk_char(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
+        f.host.present();
+    }
+
+    f.host.wait_ready();
+    REQUIRE(f.host.validation_errors == 0);
+}
 #endif

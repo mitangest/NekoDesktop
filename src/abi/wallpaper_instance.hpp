@@ -264,10 +264,13 @@ class WallpaperInstance
         bool prepared_in_crossfade{false};
         float prepared_fade_alpha{1.0f};
         bool prepared_ui_commit_pending{false};
+        bool prepared_used_triangle_diff{false};
         std::span<const RenderVertex> prepared_char_verts{};
 
         render_vk::ScreenRect char_surf{};
-        render_vk::ScreenRect prev_local_char_bounds{};
+        render_vk::ScreenRect prev_screen_char_bounds{};
+        bool was_drag_arena{false};
+        std::chrono::steady_clock::time_point drag_arena_until{};
         int shrink_hold_frames{0};
         bool last_char_visible{false};
         bool last_char_valid{false};
@@ -297,9 +300,12 @@ class WallpaperInstance
             prepared_in_crossfade = false;
             prepared_fade_alpha = 1.0f;
             prepared_ui_commit_pending = false;
+            prepared_used_triangle_diff = false;
             prepared_char_verts = {};
             char_surf = {};
-            prev_local_char_bounds = {};
+            prev_screen_char_bounds = {};
+            was_drag_arena = false;
+            drag_arena_until = {};
             shrink_hold_frames = 0;
             last_char_visible = false;
             last_char_valid = false;

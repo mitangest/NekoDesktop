@@ -78,4 +78,4 @@ vk_host_c_destroy(&vk_host);
 | `nekomote_wallpaper_get_ui_view` / `set_ui_view` | 在热切换显卡重建实例前后保存与无感恢复侧边栏展开抽屉与滚动条位置 |
 | `nekomote_read_panel_host_preferences` | 在宿主创建窗口与 Vulkan 设备之前，提前从 `panel.json` 读取用户上次保存的目标屏幕与显卡选择器 |
 | `nekomote_wallpaper_set_exit_enabled` / `poll_exit_request` | 在侧边栏底部启用“退出程序”按钮，并在主循环轮询用户触发的安全退出信号 |
-| `nekomote_wallpaper_prepare_vk_layers` / `record_vk_*` | 三层 DirectComposition 增量合成接口：分别评估并按需录制静态背景层、紧凑角色运动脏区层与稀疏 UI 层绘制命令 |
+| `nekomote_wallpaper_prepare_vk_layers` / `record_vk_*` | 三层 DirectComposition 双档增量合成接口：输出 `nekomote_vk_layer_plan`（含双档角色表面矩形 `char_surface_rect`、局部底图恢复区 `char_backdrop_rect`、非重叠脏瓦片数组 `char_dirty_rects` 及控件交互态 `ui_interacting`），按需录制静态背景层、角色增量脏区层与稀疏 UI 层绘制命令 |

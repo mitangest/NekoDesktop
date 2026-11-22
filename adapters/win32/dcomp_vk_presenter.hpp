@@ -20,10 +20,13 @@
 namespace nekomote::win32
 {
 
-// 基于 Vulkan 1.4 外部显存/双单向时间轴信号量 + D3D11.4 + 三层 DirectComposition 视觉树的异步呈现器：
+// 基于 Vulkan 1.4 外部显存/双单向时间轴信号量 + D3D11.4 + 双档无闪烁三层 DirectComposition 视觉树的异步呈现器：
 // 1. bg_visual (IDCompositionSurface): 静态背景 0 FPS 驻留，消除每帧全屏 4K 壁纸重采样与跨卡传输；
-// 2. char_visual (FLIP_SEQUENTIAL + Present1 运动脏区): 紧凑角色表面 + 异步呈现线程，根治混合显卡 DWM 高占用与 MPO 掉帧；
-// 3. ui_visual (IDCompositionVirtualSurface): 控件与 FPS 浮层仅在内容跳变时局部更新（空闲 0 FPS / FPS 计数 4 Hz）。
+// 2. char_visual (稳态整数对齐紧凑 IGNORE 底图内联 <-> 拖拽期全画布 (0,0) 原子切换 + Present1 非重叠脏瓦片):
+//    任意已绑定交换链在其生命周期内永不调用 SetOffsetX/Y（彻底根治 DXGI 与 DComp 跨通道异步引发的背景扭曲与角色抽动），
+//    档位切换通过先 Present(0,0) 后单事务 Commit(SetOffset+SetContent) 实现零闪烁原子交接；
+// 3. ui_visual (双槽异步 IDCompositionVirtualSurface + 交互期免 Trim 滞回裁剪):
+//    控件平时 0 FPS / 4 Hz 极小脏块驻留，拖动侧边栏期间零同步等待且免除逐帧虚拟页表 Trim 抖动。
 class DCompVkPresenter
 {
   public:
@@ -41,7 +44,7 @@ class DCompVkPresenter
 
     bool wait_ready() noexcept;
 
-    // 传统单层帧接口（用于离屏 --capture 截图诊断与单元验证测试）。
+    // 传统整帧接口（用于离屏 --capture 截图诊断与单元验证测试）。
     bool begin_frame(int width, int height, bool present, nekomote_vk_target* out_target) noexcept;
     int present() noexcept;
     bool capture(int width, int height, std::uint8_t* pixels) noexcept;
@@ -52,8 +55,9 @@ class DCompVkPresenter
                              nekomote_vk_target* out_target) noexcept;
     void record_bg_blit() noexcept;
     void record_clear_rect(nekomote_vk_rect screen_rect) noexcept;
-    void record_prepare_char_backdrop(nekomote_vk_rect char_surface_rect) noexcept;
-    void record_char_blit(nekomote_vk_rect char_surface_rect) noexcept;
+    void record_prepare_char_backdrop(nekomote_vk_rect backdrop_rect) noexcept;
+    void record_char_blit(nekomote_vk_rect char_surface_rect,
+                          nekomote_vk_rect char_dirty_rect) noexcept;
     void record_ui_blit(nekomote_vk_rect ui_dirty_rect) noexcept;
     int present_layered(const nekomote_vk_layer_plan& plan) noexcept;
 
