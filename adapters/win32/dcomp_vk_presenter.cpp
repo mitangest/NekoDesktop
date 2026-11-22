@@ -13,12 +13,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace nekomote::win32
@@ -27,7 +30,7 @@ namespace
 {
 
 constexpr std::uint64_t kGpuWaitNs = 5'000'000'000ULL;
-constexpr std::size_t kSharedSlotCount = 3;
+constexpr std::size_t kSharedSlotCount = 4;
 
 template <typename T>
 void safe_release(T*& ptr) noexcept
@@ -240,6 +243,7 @@ struct DCompVkPresenter::Impl
         VkImage vk_image = VK_NULL_HANDLE;
         VkDeviceMemory vk_memory = VK_NULL_HANDLE;
         std::uint64_t d3d_done_value = 0;
+        bool busy_in_present = false;
     };
 
     VkInstance instance = VK_NULL_HANDLE;
@@ -256,7 +260,8 @@ struct DCompVkPresenter::Impl
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     VkFence cpu_fence = VK_NULL_HANDLE;
-    VkSemaphore shared_timeline_sem = VK_NULL_HANDLE;
+    VkSemaphore vk_to_d3d_sem = VK_NULL_HANDLE;
+    VkSemaphore d3d_to_vk_sem = VK_NULL_HANDLE;
 
     VkImage output_image = VK_NULL_HANDLE;
     VkDeviceMemory output_memory = VK_NULL_HANDLE;
@@ -276,8 +281,10 @@ struct DCompVkPresenter::Impl
     ID3D11DeviceContext* d3d_ctx = nullptr;
     ID3D11Device5* d3d_device5 = nullptr;
     ID3D11DeviceContext4* d3d_ctx4 = nullptr;
-    ID3D11Fence* d3d_fence = nullptr;
-    HANDLE d3d_fence_nt = nullptr;
+    ID3D11Fence* vk_to_d3d_fence = nullptr;
+    HANDLE vk_to_d3d_nt = nullptr;
+    ID3D11Fence* d3d_to_vk_fence = nullptr;
+    HANDLE d3d_to_vk_nt = nullptr;
     HANDLE d3d_idle_event = nullptr;
 
     IDCompositionDevice* dcomp_device = nullptr;
@@ -289,7 +296,21 @@ struct DCompVkPresenter::Impl
     int swap_w = 0;
     int swap_h = 0;
     std::size_t next_slot = 0;
-    std::uint64_t timeline_value = 0;
+    std::uint64_t vk_timeline_value = 0;
+    std::uint64_t d3d_timeline_value = 0;
+
+    // 独立异步 D3D11/DXGI 呈现工作线程：将跨卡 CopyResource 与 swapchain->Present() 彻底移出 Vulkan 渲染主线程，
+    // 消除鼠标跨窗口边界改光标、划过桌面图标或 DWM 合成波动时 DXGI Present 阻塞渲染锁相环导致的瞬时掉帧。
+    std::mutex present_mutex_;
+    std::condition_variable present_cv_;
+    std::condition_variable present_idle_cv_;
+    std::thread present_worker_;
+    int queued_slot = -1;
+    std::uint64_t queued_vk_done = 0;
+    bool present_worker_started = false;
+    bool present_stopping = false;
+    bool present_busy = false;
+    std::atomic<int> async_present_status{0};
 
     bool pending = false;
     bool recording = false;
@@ -310,13 +331,152 @@ struct DCompVkPresenter::Impl
         return VK_FALSE;
     }
 
+    void start_present_worker()
+    {
+        std::lock_guard<std::mutex> lock(present_mutex_);
+        if (present_worker_started)
+            return;
+        present_stopping = false;
+        present_busy = false;
+        queued_slot = -1;
+        queued_vk_done = 0;
+        async_present_status.store(0, std::memory_order_relaxed);
+        present_worker_started = true;
+        present_worker_ = std::thread([this] { present_thread_main(); });
+    }
+
+    void drain_present_worker() noexcept
+    {
+        std::unique_lock<std::mutex> lock(present_mutex_);
+        if (!present_worker_started)
+            return;
+        if (queued_slot >= 0)
+        {
+            slots[static_cast<std::size_t>(queued_slot)].busy_in_present = false;
+            queued_slot = -1;
+            queued_vk_done = 0;
+        }
+        present_idle_cv_.wait(lock, [this] { return queued_slot < 0 && !present_busy; });
+    }
+
+    void stop_present_worker() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(present_mutex_);
+            if (!present_worker_started)
+                return;
+            if (queued_slot >= 0)
+            {
+                slots[static_cast<std::size_t>(queued_slot)].busy_in_present = false;
+                queued_slot = -1;
+                queued_vk_done = 0;
+            }
+            present_stopping = true;
+        }
+        present_cv_.notify_all();
+        if (present_worker_.joinable())
+            present_worker_.join();
+        std::lock_guard<std::mutex> lock(present_mutex_);
+        present_worker_started = false;
+        present_stopping = false;
+        present_busy = false;
+    }
+
+    void present_thread_main() noexcept
+    {
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        for (;;)
+        {
+            std::size_t slot_idx = 0;
+            std::uint64_t vk_done_val = 0;
+            {
+                std::unique_lock<std::mutex> lock(present_mutex_);
+                present_cv_.wait(lock, [this] { return present_stopping || queued_slot >= 0; });
+                if (present_stopping)
+                {
+                    present_busy = false;
+                    present_idle_cv_.notify_all();
+                    break;
+                }
+                slot_idx = static_cast<std::size_t>(queued_slot);
+                vk_done_val = queued_vk_done;
+                queued_slot = -1;
+                queued_vk_done = 0;
+                present_busy = true;
+            }
+
+            int frame_rc = 0;
+            std::uint64_t d3d_done = 0;
+            SharedSlot& slot = slots[slot_idx];
+            if (!swapchain || !d3d_ctx || !d3d_ctx4 || !vk_to_d3d_fence || !d3d_to_vk_fence ||
+                !slot.d3d_tex)
+            {
+                frame_rc = -1;
+            }
+            else if (FAILED(d3d_ctx4->Wait(vk_to_d3d_fence, vk_done_val)))
+            {
+                frame_rc = -1;
+            }
+            else
+            {
+                ID3D11Texture2D* backbuf = nullptr;
+                if (FAILED(swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                                                reinterpret_cast<void**>(&backbuf))) ||
+                    !backbuf)
+                {
+                    frame_rc = -1;
+                }
+                else
+                {
+                    d3d_ctx->CopyResource(backbuf, slot.d3d_tex);
+                    backbuf->Release();
+                    d3d_done = ++d3d_timeline_value;
+                    if (FAILED(d3d_ctx4->Signal(d3d_to_vk_fence, d3d_done)))
+                        frame_rc = -1;
+                }
+            }
+
+            if (frame_rc == 0)
+            {
+                const HRESULT hr = swapchain->Present(0, present_flags);
+                if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+                    hr == DXGI_ERROR_DEVICE_HUNG)
+                {
+                    std::fprintf(stderr, "[dcomp_vk] DXGI Present device lost: 0x%08lx\n",
+                                 static_cast<unsigned long>(hr));
+                    frame_rc = -1;
+                }
+                else if (FAILED(hr))
+                {
+                    std::fprintf(stderr, "[dcomp_vk] DXGI Present transient warning: 0x%08lx\n",
+                                 static_cast<unsigned long>(hr));
+                    frame_rc = 1;
+                }
+            }
+
+            if (frame_rc != 0)
+                async_present_status.store(frame_rc, std::memory_order_release);
+
+            {
+                std::lock_guard<std::mutex> lock(present_mutex_);
+                if (d3d_done > 0)
+                    slot.d3d_done_value = d3d_done;
+                slot.busy_in_present = false;
+                present_busy = false;
+            }
+            present_idle_cv_.notify_all();
+        }
+    }
+
     void wait_d3d_idle() noexcept
     {
-        if (d3d_fence && d3d_idle_event && timeline_value > 0)
+        drain_present_worker();
+        if (d3d_to_vk_fence && d3d_idle_event && d3d_timeline_value > 0)
         {
-            if (d3d_fence->GetCompletedValue() < timeline_value)
+            if (d3d_to_vk_fence->GetCompletedValue() < d3d_timeline_value)
             {
-                if (SUCCEEDED(d3d_fence->SetEventOnCompletion(timeline_value, d3d_idle_event)))
+                if (SUCCEEDED(
+                        d3d_to_vk_fence->SetEventOnCompletion(d3d_timeline_value, d3d_idle_event)))
                     (void)::WaitForSingleObject(d3d_idle_event, 2000);
             }
         }
@@ -339,12 +499,14 @@ struct DCompVkPresenter::Impl
 
     void destroy_swap_resources() noexcept
     {
+        drain_present_worker();
         if (device)
             (void)vkDeviceWaitIdle(device);
         wait_d3d_idle();
         pending = false;
         recording = false;
         present_frame = false;
+        async_present_status.store(0, std::memory_order_relaxed);
 
         destroy_shared_slots();
         if (dcomp_visual)
@@ -358,6 +520,7 @@ struct DCompVkPresenter::Impl
 
     void destroy_all() noexcept
     {
+        stop_present_worker();
         destroy_swap_resources();
 
         if (output_view && device)
@@ -371,9 +534,12 @@ struct DCompVkPresenter::Impl
         output_memory = VK_NULL_HANDLE;
         output_w = output_h = 0;
 
-        if (shared_timeline_sem && device)
-            vkDestroySemaphore(device, shared_timeline_sem, nullptr);
-        shared_timeline_sem = VK_NULL_HANDLE;
+        if (vk_to_d3d_sem && device)
+            vkDestroySemaphore(device, vk_to_d3d_sem, nullptr);
+        vk_to_d3d_sem = VK_NULL_HANDLE;
+        if (d3d_to_vk_sem && device)
+            vkDestroySemaphore(device, d3d_to_vk_sem, nullptr);
+        d3d_to_vk_sem = VK_NULL_HANDLE;
         if (cpu_fence && device)
             vkDestroyFence(device, cpu_fence, nullptr);
         cpu_fence = VK_NULL_HANDLE;
@@ -394,17 +560,23 @@ struct DCompVkPresenter::Impl
         safe_release(dcomp_target);
         safe_release(dcomp_device);
 
-        if (d3d_fence_nt)
+        if (vk_to_d3d_nt)
         {
-            ::CloseHandle(d3d_fence_nt);
-            d3d_fence_nt = nullptr;
+            ::CloseHandle(vk_to_d3d_nt);
+            vk_to_d3d_nt = nullptr;
+        }
+        if (d3d_to_vk_nt)
+        {
+            ::CloseHandle(d3d_to_vk_nt);
+            d3d_to_vk_nt = nullptr;
         }
         if (d3d_idle_event)
         {
             ::CloseHandle(d3d_idle_event);
             d3d_idle_event = nullptr;
         }
-        safe_release(d3d_fence);
+        safe_release(vk_to_d3d_fence);
+        safe_release(d3d_to_vk_fence);
         safe_release(d3d_ctx4);
         safe_release(d3d_device5);
         safe_release(d3d_ctx);
@@ -531,30 +703,24 @@ struct DCompVkPresenter::Impl
         scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         scd.SampleDesc.Count = 1;
         scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        scd.BufferCount = 3;
+        scd.BufferCount = 4;
         scd.Scaling = DXGI_SCALING_STRETCH;
         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        scd.AlphaMode =
-            transparent_alpha ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
-        const bool use_tearing = (!transparent_alpha && allow_tearing);
-        scd.Flags = use_tearing ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0U;
+        // 统一使用 PREMULTIPLIED 模式（壁纸不透明模式下输出 Alpha 恒为 1.0 视觉完全等价），
+        // 使混合显卡跨适配器呈现稳定锁定在零拷贝 Composed: Flip 路径，彻底规避鼠标跨窗口边界或移至桌面时
+        // DWM 在 Independent Flip (MPO 硬件叠加平面) 与 Composed 之间反复升降级引发的 15-30ms 掉帧。
+        scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        scd.Flags = 0U;
 
-        HRESULT hr = dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr,
-                                                                 &swapchain);
-        if (FAILED(hr) && use_tearing)
-        {
-            scd.Flags = 0U;
-            hr = dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr, &swapchain);
-        }
+        const HRESULT hr = dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr,
+                                                                       &swapchain);
         if (FAILED(hr) || !swapchain)
         {
             std::fprintf(stderr, "[dcomp_vk] CreateSwapChainForComposition failed: 0x%08lx\n",
                          static_cast<unsigned long>(hr));
             return false;
         }
-        present_flags = (scd.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
-                            ? static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING)
-                            : 0U;
+        present_flags = 0U;
 
         for (auto& slot : slots)
         {
@@ -661,21 +827,45 @@ struct DCompVkPresenter::Impl
         return true;
     }
 
-    bool submit_recorded_frame(SharedSlot** out_presented_slot,
+    bool submit_recorded_frame(std::size_t* out_slot_index,
                                std::uint64_t* out_vk_signal_value) noexcept
     {
-        if (out_presented_slot)
-            *out_presented_slot = nullptr;
+        if (out_slot_index)
+            *out_slot_index = 0;
         if (out_vk_signal_value)
             *out_vk_signal_value = 0;
         if (!recording)
             return true;
 
         SharedSlot* active_slot = nullptr;
+        std::size_t active_idx = 0;
+        std::uint64_t wait_d3d_val = 0;
         if (present_frame)
         {
-            active_slot = &slots[next_slot % kSharedSlotCount];
-            ++next_slot;
+            {
+                std::lock_guard<std::mutex> lock(present_mutex_);
+                for (std::size_t attempt = 0; attempt < kSharedSlotCount; ++attempt)
+                {
+                    const std::size_t cand = (next_slot + attempt) % kSharedSlotCount;
+                    if (!slots[cand].busy_in_present)
+                    {
+                        active_idx = cand;
+                        next_slot = (cand + 1U) % kSharedSlotCount;
+                        active_slot = &slots[cand];
+                        wait_d3d_val = active_slot->d3d_done_value;
+                        break;
+                    }
+                }
+            }
+            if (!active_slot)
+            {
+                drain_present_worker();
+                std::lock_guard<std::mutex> lock(present_mutex_);
+                active_idx = next_slot % kSharedSlotCount;
+                next_slot = (active_idx + 1U) % kSharedSlotCount;
+                active_slot = &slots[active_idx];
+                wait_d3d_val = active_slot->d3d_done_value;
+            }
 
             record_barrier(commands, output_image, output_layout,
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -719,18 +909,18 @@ struct DCompVkPresenter::Impl
         std::uint64_t vk_done_val = 0;
         if (active_slot)
         {
-            vk_done_val = ++timeline_value;
-            if (active_slot->d3d_done_value > 0)
+            vk_done_val = ++vk_timeline_value;
+            if (wait_d3d_val > 0)
             {
                 wait_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-                wait_sem.semaphore = shared_timeline_sem;
-                wait_sem.value = active_slot->d3d_done_value;
+                wait_sem.semaphore = d3d_to_vk_sem;
+                wait_sem.value = wait_d3d_val;
                 wait_sem.stageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
                 si.waitSemaphoreInfoCount = 1;
                 si.pWaitSemaphoreInfos = &wait_sem;
             }
             signal_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-            signal_sem.semaphore = shared_timeline_sem;
+            signal_sem.semaphore = vk_to_d3d_sem;
             signal_sem.value = vk_done_val;
             signal_sem.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
             si.signalSemaphoreInfoCount = 1;
@@ -742,8 +932,8 @@ struct DCompVkPresenter::Impl
 
         recording = false;
         pending = true;
-        if (out_presented_slot)
-            *out_presented_slot = active_slot;
+        if (out_slot_index)
+            *out_slot_index = active_idx;
         if (out_vk_signal_value)
             *out_vk_signal_value = vk_done_val;
         return true;
@@ -1059,19 +1249,25 @@ void DCompVkPresenter::init(HWND hwnd, std::string_view pci_selector, bool trans
                                                        reinterpret_cast<void**>(&dxgi_dev1))) &&
                 dxgi_dev1)
             {
-                // 将跨适配器翻转队列上限收敛至 1，防止高刷 (>60Hz) 下多帧积压引发突发式呈现等待导致帧率抖动。
-                (void)dxgi_dev1->SetMaximumFrameLatency(1);
+                (void)dxgi_dev1->SetMaximumFrameLatency(3);
                 dxgi_dev1->Release();
             }
 
             if (FAILED(p.d3d_device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED,
                                                   __uuidof(ID3D11Fence),
-                                                  reinterpret_cast<void**>(&p.d3d_fence))) ||
-                !p.d3d_fence ||
-                FAILED(p.d3d_fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr,
-                                                       &p.d3d_fence_nt)) ||
-                !p.d3d_fence_nt)
-                throw std::runtime_error("cannot create shared D3D11 fence");
+                                                  reinterpret_cast<void**>(&p.vk_to_d3d_fence))) ||
+                !p.vk_to_d3d_fence ||
+                FAILED(p.vk_to_d3d_fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr,
+                                                             &p.vk_to_d3d_nt)) ||
+                !p.vk_to_d3d_nt ||
+                FAILED(p.d3d_device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED,
+                                                  __uuidof(ID3D11Fence),
+                                                  reinterpret_cast<void**>(&p.d3d_to_vk_fence))) ||
+                !p.d3d_to_vk_fence ||
+                FAILED(p.d3d_to_vk_fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr,
+                                                             &p.d3d_to_vk_nt)) ||
+                !p.d3d_to_vk_nt)
+                throw std::runtime_error("cannot create bidirectional shared D3D11 fences");
 
             p.d3d_idle_event = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
@@ -1083,8 +1279,9 @@ void DCompVkPresenter::init(HWND hwnd, std::string_view pci_selector, bool trans
             VkSemaphoreCreateInfo smci{};
             smci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
             smci.pNext = &stci;
-            if (vkCreateSemaphore(p.device, &smci, nullptr, &p.shared_timeline_sem) != VK_SUCCESS)
-                throw std::runtime_error("cannot create Vulkan timeline semaphore");
+            if (vkCreateSemaphore(p.device, &smci, nullptr, &p.vk_to_d3d_sem) != VK_SUCCESS ||
+                vkCreateSemaphore(p.device, &smci, nullptr, &p.d3d_to_vk_sem) != VK_SUCCESS)
+                throw std::runtime_error("cannot create Vulkan timeline semaphores");
 
             auto import_sem = reinterpret_cast<PFN_vkImportSemaphoreWin32HandleKHR>(
                 vkGetDeviceProcAddr(p.device, "vkImportSemaphoreWin32HandleKHR"));
@@ -1093,11 +1290,16 @@ void DCompVkPresenter::init(HWND hwnd, std::string_view pci_selector, bool trans
 
             VkImportSemaphoreWin32HandleInfoKHR ishi{};
             ishi.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR;
-            ishi.semaphore = p.shared_timeline_sem;
+            ishi.semaphore = p.vk_to_d3d_sem;
             ishi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE_BIT;
-            ishi.handle = p.d3d_fence_nt;
+            ishi.handle = p.vk_to_d3d_nt;
             if (import_sem(p.device, &ishi) != VK_SUCCESS)
-                throw std::runtime_error("cannot import shared D3D11 fence into Vulkan");
+                throw std::runtime_error("cannot import vk_to_d3d D3D11 fence into Vulkan");
+
+            ishi.semaphore = p.d3d_to_vk_sem;
+            ishi.handle = p.d3d_to_vk_nt;
+            if (import_sem(p.device, &ishi) != VK_SUCCESS)
+                throw std::runtime_error("cannot import d3d_to_vk D3D11 fence into Vulkan");
 
             if (FAILED(::DCompositionCreateDevice(nullptr, __uuidof(IDCompositionDevice),
                                                   reinterpret_cast<void**>(&p.dcomp_device))) ||
@@ -1106,6 +1308,8 @@ void DCompVkPresenter::init(HWND hwnd, std::string_view pci_selector, bool trans
 
             if (!p.bind_dcomp_window(hwnd))
                 throw std::runtime_error("cannot bind DirectComposition visual target to HWND");
+
+            p.start_present_worker();
         }
     }
     catch (...)
@@ -1120,6 +1324,7 @@ bool DCompVkPresenter::replace_window(HWND new_hwnd) noexcept
     auto& p = *impl_;
     if (p.recording || !p.device || !new_hwnd || !::IsWindow(new_hwnd))
         return false;
+    p.drain_present_worker();
     return p.bind_dcomp_window(new_hwnd);
 }
 
@@ -1180,46 +1385,38 @@ bool DCompVkPresenter::begin_frame(int width, int height, bool present,
 int DCompVkPresenter::present() noexcept
 {
     auto& p = *impl_;
-    Impl::SharedSlot* slot = nullptr;
-    std::uint64_t vk_done_val = 0;
-    if (!p.submit_recorded_frame(&slot, &vk_done_val))
-        return -1;
-    if (!p.present_frame || !slot)
-        return 0;
-    p.present_frame = false;
-
-    if (FAILED(p.d3d_ctx4->Wait(p.d3d_fence, vk_done_val)))
-        return -1;
-
-    ID3D11Texture2D* backbuf = nullptr;
-    if (FAILED(p.swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D),
-                                      reinterpret_cast<void**>(&backbuf))) ||
-        !backbuf)
-        return -1;
-    p.d3d_ctx->CopyResource(backbuf, slot->d3d_tex);
-    backbuf->Release();
-
-    slot->d3d_done_value = ++p.timeline_value;
-    if (FAILED(p.d3d_ctx4->Signal(p.d3d_fence, slot->d3d_done_value)))
-        return -1;
-
-    const HRESULT hr = p.swapchain->Present(0, p.present_flags);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
-        hr == DXGI_ERROR_DEVICE_HUNG)
+    const int prev_err = p.async_present_status.exchange(0, std::memory_order_acq_rel);
+    if (prev_err < 0)
     {
-        std::fprintf(stderr, "[dcomp_vk] DXGI Present device lost: 0x%08lx\n",
-                     static_cast<unsigned long>(hr));
+        p.recording = false;
+        p.present_frame = false;
         return -1;
     }
-    if (FAILED(hr))
+    if (prev_err > 0)
     {
-        std::fprintf(stderr, "[dcomp_vk] DXGI Present transient warning: 0x%08lx\n",
-                     static_cast<unsigned long>(hr));
         p.swap_w = 0;
         p.swap_h = 0;
-        return 1;
     }
-    return 0;
+
+    std::size_t slot_idx = 0;
+    std::uint64_t vk_done_val = 0;
+    const bool want_present = p.present_frame;
+    if (!p.submit_recorded_frame(&slot_idx, &vk_done_val))
+        return -1;
+    p.present_frame = false;
+    if (!want_present || vk_done_val == 0)
+        return 0;
+
+    {
+        std::lock_guard<std::mutex> lock(p.present_mutex_);
+        if (p.queued_slot >= 0)
+            p.slots[static_cast<std::size_t>(p.queued_slot)].busy_in_present = false;
+        p.slots[slot_idx].busy_in_present = true;
+        p.queued_slot = static_cast<int>(slot_idx);
+        p.queued_vk_done = vk_done_val;
+    }
+    p.present_cv_.notify_one();
+    return prev_err > 0 ? 1 : 0;
 }
 
 bool DCompVkPresenter::capture(int width, int height, std::uint8_t* pixels) noexcept

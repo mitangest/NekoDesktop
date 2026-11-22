@@ -59,7 +59,7 @@ flowchart TD
 
 - **全进程零 `WS_EX_LAYERED` GDI 精灵**：拦截窗同样采用 `DirectComposition` 零重定向表面，彻底消除悬停角色/控件时 `SetLayeredWindowAttributes` 触发的 `win32k` GDI 精灵锁争用。
 - **渲染主线程零消息唤醒与零 DWM IPC**：互动期间 1000Hz 鼠标触发的 `WM_NCHITTEST`、`WM_SETCURSOR`、`WM_MOUSEMOVE`、`SetWindowPos` 以及 `DwmGetWindowAttribute` 顶层遮挡窗口枚举 100% 运行在 `InputShieldWorker` 线程；渲染主线程仅读取纯内存缓存矩形并按精确帧节拍批量消费按键/滚轮事件，使互动时的帧定时精度与静置状态完全一致。
-- **空白桌面透传与外部框选保护**：未命中角色或控件时拦截窗处于 `SW_HIDE` 隐藏状态，鼠标事件 100% 原生直达 `SysListView32`；若左键最初是在空白桌面按下的（正在框选桌面），即使滑过角色也保持隐藏绝不中途抢夺焦点。
+- **空白桌面透传与屏幕外无抖动驻留**：未命中角色或控件时拦截窗平移驻留至屏幕外 `(-32000, -32000)`（首次显示后不再反复调用 `SW_HIDE` / `SWP_SHOWWINDOW`，避免触发 DWM 顶层视觉树重建与混合显卡 MPO 硬件叠加层降级抖动），鼠标事件 100% 原生直达 `SysListView32`；若左键最初是在空白桌面按下的（正在框选桌面），即使滑过角色也保持在屏幕外绝不中途抢夺焦点。
 
 ### 2.3 零内核唤醒风暴的全局目光跟随
 
@@ -104,7 +104,7 @@ sequenceDiagram
 - **包围盒精确裁剪**：在 CPU 准备阶段通过连续顶点区间（`VertexSpan`）快速计算角色与 UI 脏区域包围盒，缩小 `renderArea` 与 `scissor`，大幅降低 2K/4K 高分屏下的透明像素填充带宽。
 
 ### 4.2 Vulkan 1.4 -> DirectComposition 零重定向跨卡呈现、全屏遮挡暂停与实时音频保护
-- **DirectComposition `FLIP_DISCARD` 硬件跨卡呈现（`DCompVkPresenter`）**：在混合显卡笔记本（如 NVIDIA Optimus 独显渲染、AMD 核显驱动高刷主屏 DWM）场景下，摒弃传统 `VK_KHR_win32_surface` 与 `WS_EX_LAYERED`（`SetLayeredWindowAttributes` GDI 重定向表面），改由 `VK_KHR_external_memory_win32`（3 组共享 NT 纹理槽位）+ `VK_KHR_external_semaphore_win32`（共享 D3D11 硬件时间轴围栏）将 Vulkan 1.4 渲染画面零 CPU 等待移交同卡 D3D11.4 `CreateSwapChainForComposition`（`DXGI_SWAP_EFFECT_FLIP_DISCARD | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`，4 缓冲）与 `DirectComposition`，直接激活 Windows 11 WDDM 3.2 硬件跨适配器扫描输出（CASO），彻底消除滑动鼠标时的跨卡合成卡顿。
+- **DirectComposition 异步 `FLIP_DISCARD` 硬件跨卡呈现（`DCompVkPresenter`）**：在混合显卡笔记本（如 NVIDIA Optimus 独显渲染、AMD 核显驱动高刷主屏 DWM）场景下，摒弃传统 `VK_KHR_win32_surface` 与 `WS_EX_LAYERED`（`SetLayeredWindowAttributes` GDI 重定向表面），改由 `VK_KHR_external_memory_win32`（4 组共享 NT 纹理槽位）+ `VK_KHR_external_semaphore_win32`（一对单向共享 D3D11 硬件时间轴围栏 `vk_to_d3d` / `d3d_to_vk`）将 Vulkan 1.4 渲染画面无锁投递给独立 `PresentWorker` 呈现线程，在后台异步执行 `d3d_ctx4->Wait`、`CopyResource` 与 D3D11.4 `CreateSwapChainForComposition`（`DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DXGI_ALPHA_MODE_PREMULTIPLIED`，4 缓冲，`MaximumFrameLatency = 3`）提交，使跨适配器共享合成永久锁定于零拷贝 `Composed: Flip` 快速通道，彻底消除桌面光标形状切换、桌面图标悬停及进出角色判定区时触发的 DWM 多平面叠加（MPO `Independent Flip`）升降级卡顿与 `Present` 同步阻塞。
 - **智能遮挡暂停**：结合低频系统级 `SetWinEventHook`（仅监听焦点切换、拖拽结束与最小化起止 `EVENT_SYSTEM_MINIMIZESTART`）+ `300 ms` 轻量轮询、`DWMWA_CLOAKED`（排除虚拟桌面或后台 UWP 挂起窗口）与 `SHQueryUserNotificationState`（识别独占全屏 D3D/Vulkan 游戏），并白名单排除任务栏托盘菜单与系统飞出层。一旦目标屏幕被完全遮挡：
   1. 立即暂停动画推进、GPU 渲染与 `WASAPI` 音频流（CPU / GPU 占用归零）；
   2. 开启主线程 Windows 11 `EcoQoS`（`ThreadPowerThrottling`）能效模式；当遮挡窗口最小化或切回桌面瞬间零防抖立即恢复。

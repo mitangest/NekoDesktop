@@ -615,6 +615,20 @@ void collect_covering_rects_above_desktop(HWND desktop_anchor, HWND progman, HWN
         if (is_desktop_surface_window(cur, our_hwnd, our_shield))
             break;
 
+        wchar_t cls[64]{};
+        if (::GetClassNameW(cur, cls, 64) > 0)
+        {
+            if (std::wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+                std::wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+                std::wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+                std::wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+                std::wcscmp(cls, L"Windows.UI.Input.InputSite.WindowClass") == 0 ||
+                std::wcscmp(cls, L"ForegroundStaging") == 0)
+            {
+                continue;
+            }
+        }
+
         const LONG_PTR ex = ::GetWindowLongPtrW(cur, GWL_EXSTYLE);
         if ((ex & WS_EX_TRANSPARENT) != 0)
             continue;
@@ -1088,7 +1102,9 @@ class InputShieldWorker
             std::lock_guard<std::mutex> lock(cover_mutex_);
             cover_rects_ = scratch_rects;
         }
-        auto next_scan = Clock::now() + std::chrono::milliseconds(80);
+        auto next_scan = Clock::now() + std::chrono::milliseconds(1500);
+        bool shown_once = false;
+        constexpr int kParkedCoord = -32000;
 
         for (;;)
         {
@@ -1130,7 +1146,14 @@ class InputShieldWorker
                 {
                     if (cur_vis)
                     {
-                        ::ShowWindow(hwnd, SW_HIDE);
+                        // 将拦截窗平滑移至屏幕外停泊 (-32000, -32000) 而非反复调用 SW_HIDE / SWP_SHOWWINDOW，
+                        // 彻底消除鼠标进出角色判定区瞬间触发 DWM 顶层视觉树重建导致的掉帧。
+                        (void)::SetWindowPos(hwnd, nullptr, kParkedCoord, kParkedCoord, kShieldSize,
+                                             kShieldSize,
+                                             SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE |
+                                                 SWP_NOSENDCHANGING | SWP_NOREDRAW);
+                        shield_x_.store(kParkedCoord, std::memory_order_relaxed);
+                        shield_y_.store(kParkedCoord, std::memory_order_relaxed);
                         visible_.store(false, std::memory_order_release);
                     }
                 }
@@ -1142,9 +1165,13 @@ class InputShieldWorker
                     HWND prev = ref_anchor ? ::GetWindow(ref_anchor, GW_HWNDPREV) : nullptr;
                     while (prev && prev == hwnd)
                         prev = ::GetWindow(prev, GW_HWNDPREV);
+                    const UINT flags = shown_once
+                                           ? (SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOSENDCHANGING |
+                                              SWP_NOREDRAW)
+                                           : (SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING);
                     (void)::SetWindowPos(hwnd, prev ? prev : HWND_TOP, sx, sy, kShieldSize,
-                                         kShieldSize,
-                                         SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING);
+                                         kShieldSize, flags);
+                    shown_once = true;
                     shield_x_.store(sx, std::memory_order_relaxed);
                     shield_y_.store(sy, std::memory_order_relaxed);
                     visible_.store(true, std::memory_order_release);
@@ -1172,14 +1199,14 @@ class InputShieldWorker
             const auto now = Clock::now();
             if (force_scan || now >= next_scan)
             {
-                next_scan = now + std::chrono::milliseconds(80);
+                next_scan = now + std::chrono::milliseconds(1500);
                 collect_covering_rects_above_desktop(anchor, progman, render_hwnd, hwnd,
                                                      control_hwnd, scratch_rects);
                 std::lock_guard<std::mutex> lock(cover_mutex_);
                 cover_rects_ = scratch_rects;
             }
 
-            const DWORD timeout_ms = visible_.load(std::memory_order_relaxed) ? 80u : 200u;
+            const DWORD timeout_ms = 500u;
             if (wake_evt)
             {
                 (void)::MsgWaitForMultipleObjectsEx(1, &wake_evt, timeout_ms, QS_ALLINPUT,
@@ -2174,7 +2201,8 @@ void Host::Impl::attach_to_desktop(const DesktopHostTarget* pre_resolved)
 
     LONG_PTR style = ::GetWindowLongPtrW(hwnd_, GWL_STYLE);
     style = (style & ~static_cast<LONG_PTR>(WS_POPUP)) |
-            static_cast<LONG_PTR>(WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+            static_cast<LONG_PTR>(WS_CHILD | WS_VISIBLE | WS_DISABLED | WS_CLIPSIBLINGS |
+                                  WS_CLIPCHILDREN);
     (void)::SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
 
     (void)::SetWindowPos(hwnd_, desktop_target_.insert_after, static_cast<int>(pt.x),
@@ -3459,6 +3487,8 @@ void Host::Impl::run()
         session_monitor_ = std::make_unique<nekomote::host_session::Monitor>();
 
     last_frame_ = next_frame_ = Clock::now();
+    Clock::time_point armed_timer_wake{};
+    bool timer_armed = false;
     while (!closed_ && !g_stop_requested.load(std::memory_order_acquire))
     {
         MSG msg{};
@@ -3498,7 +3528,10 @@ void Host::Impl::run()
             }
         }
 
+        const auto prev_rendered = rendered_frames_;
         tick_frame_if_due();
+        if (rendered_frames_ != prev_rendered)
+            timer_armed = false;
         input_shield_.set_render_idle(idle_wait_);
         if (!closed_ && options_.frames == 0)
             poll_ui_hardware_requests();
@@ -3526,6 +3559,7 @@ void Host::Impl::run()
                     due.QuadPart = -(clamped_ns / 100);
                     if (::SetWaitableTimer(frame_timer_, &due, 0, nullptr, nullptr, FALSE))
                     {
+                        timer_armed = false;
                         (void)::MsgWaitForMultipleObjectsEx(1, &frame_timer_, 250u,
                                                             kFrameWaitWakeMask,
                                                             MWMO_INPUTAVAILABLE);
@@ -3535,20 +3569,28 @@ void Host::Impl::run()
             }
             if (remaining_ns > kSpinLeadNs + 150'000)
             {
-                const auto sleep_ns =
-                    std::min<std::int64_t>(remaining_ns - kSpinLeadNs, 250'000'000LL);
-                LARGE_INTEGER due{};
-                due.QuadPart = -(sleep_ns / 100);
-                if (::SetWaitableTimer(frame_timer_, &due, 0, nullptr, nullptr, FALSE))
+                // 每帧仅设置一次内核等待定时器：若中途被偶发系统广播消息提前唤醒，保持原内核定时器截止点不被重设冲掉。
+                if (!timer_armed || armed_timer_wake != target_wake)
                 {
-                    (void)::MsgWaitForMultipleObjectsEx(1, &frame_timer_, 250u, kFrameWaitWakeMask,
-                                                        MWMO_INPUTAVAILABLE);
-                    continue;
+                    const auto sleep_ns =
+                        std::min<std::int64_t>(remaining_ns - kSpinLeadNs, 250'000'000LL);
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -(sleep_ns / 100);
+                    if (::SetWaitableTimer(frame_timer_, &due, 0, nullptr, nullptr, FALSE))
+                    {
+                        armed_timer_wake = target_wake;
+                        timer_armed = true;
+                    }
                 }
+                const DWORD wait_rc = ::MsgWaitForMultipleObjectsEx(
+                    1, &frame_timer_, 250u, kFrameWaitWakeMask, MWMO_INPUTAVAILABLE);
+                if (wait_rc == WAIT_OBJECT_0)
+                    timer_armed = false;
+                continue;
             }
             else if (remaining_ns > 0)
             {
-                // 最后 <= 0.5ms 使用轻量 PAUSE 指令无中断卡点对齐目标帧时刻，杜绝系统队列查询引起的唤醒抖动。
+                timer_armed = false;
                 while (Clock::now() < target_wake)
                 {
                     if (g_stop_requested.load(std::memory_order_relaxed))
