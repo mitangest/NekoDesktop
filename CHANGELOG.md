@@ -8,7 +8,7 @@
 
 ### 独显跨卡呈现与鼠标移动防卡顿架构重构
 - **新增 `DCompVkPresenter`（Vulkan 1.4 -> D3D11.4 -> DirectComposition `FLIP_DISCARD` 硬件跨卡呈现）**：彻底弃用 NVIDIA Optimus 下不支持硬件翻转且与鼠标光标精灵锁冲突的原生 `VK_KHR_win32_surface` + `WS_EX_LAYERED`（`SetLayeredWindowAttributes` GDI 重定向表面），改用 `VK_KHR_external_memory_win32`（3 组共享 NT 纹理槽）+ `VK_KHR_external_semaphore_win32`（共享硬件时间轴信号量）零 CPU 等待桥接同卡 `CreateSwapChainForComposition`（`DXGI_SWAP_EFFECT_FLIP_DISCARD | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`）与 `DirectComposition`，并将壁纸窗口切换为 `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT`，直接启用 Windows 11 WDDM 3.2 硬件跨适配器扫描输出（CASO）与内核级点击透传。
-- **清零鼠标滑动内核唤醒与跨进程 `WM_NCHITTEST`**：移除对象级 `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` 与 `RIDEV_INPUTSINK`（`WM_INPUT`），屏蔽 `MsgWaitForMultipleObjectsEx` 中的 `QS_MOUSEMOVE` 提前唤醒；输入拦截层升级为 `96×96`，先执行纯进程内 `O(1)` 命中检测，再通过纯内存顶层窗口矩形遍历替代 `WindowFromPoint` 跨进程同步 `WM_NCHITTEST`。
+- **独立线程 DirectComposition 输入拦截层（根治高刷互动帧率抖动）**：移除对象级 `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` 与 `RIDEV_INPUTSINK`（`WM_INPUT`）；新增 `InputShieldWorker` 独立输入工作线程与 `256×256` `WS_EX_NOREDIRECTIONBITMAP` DirectComposition `1/255` Alpha 拦截窗，彻底淘汰全进程最后一个传统 `WS_EX_LAYERED` GDI 精灵窗口，将互动期间 1000Hz `WM_NCHITTEST` / `WM_SETCURSOR` 同步消息唤醒、`SetWindowPos` 及 `DwmGetWindowAttribute` 遮挡扫描 100% 隔离出 Vulkan 渲染主线程，并对高刷拖拽平移差值补偿与滚轮/滑块配置落盘做防抖合并。
 - **高刷（`> 60 FPS`）稳帧锁相与 E-mote 亚帧平滑插值**：
   - 显式关闭活跃壁纸进程的 Windows 11 `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`（`0x4`）与后台降频（遮挡暂停时自动恢复 `EcoQoS`），解决非前台 GUI 窗口在设置超过 60 帧时被内核强制合并至 `15.625 ms`（`64 Hz`）造成帧率剧烈跳变的问题。
   - 引入 E-mote（`emoteplayer.js`）同款余数保相节流算法（`finished_now - (behind % period) + period`）、末尾 `350 µs` 精确卡点及 DXGI `SetMaximumFrameLatency(1)`，消除单帧微超时被腰斩至半帧率的现象。

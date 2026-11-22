@@ -89,6 +89,7 @@ nekomote_error WallpaperInstance::set_vk_target(render_vk::Target target)
 
 WallpaperInstance::~WallpaperInstance()
 {
+    flush_deferred_config_save();
     retire_audio_device();
     for (auto& task : retired_audio_tasks_)
     {
@@ -255,6 +256,7 @@ nekomote_error WallpaperInstance::set_paused(bool paused)
     {
         panel_.volume_dragging = false;
         ui_context_.cancel_pointer_input();
+        flush_deferred_config_save();
     }
     presentation_dirty_ = true;
     controller_.set_paused(paused);
@@ -270,6 +272,7 @@ nekomote_error WallpaperInstance::set_output_available(bool available)
     {
         panel_.volume_dragging = false;
         ui_context_.cancel_pointer_input();
+        flush_deferred_config_save();
     }
     presentation_dirty_ = true;
     controller_.set_output_unavailable(output_unavailable_);
@@ -743,7 +746,29 @@ nekomote_error WallpaperInstance::advance(double dt)
         audio_device_->set_volume(panel_.muted ? 0.0f : panel_.volume);
     controller_.set_audio_level(audio_device_ ? audio_device_->snapshot().rms : 0.0f);
     controller_.advance(dt);
+    if (deferred_config_save_ && !panel_.volume_dragging &&
+        std::chrono::steady_clock::now() >= deferred_save_deadline_)
+    {
+        flush_deferred_config_save();
+    }
     return check_session();
+}
+
+void WallpaperInstance::flush_deferred_config_save() noexcept
+{
+    if (!deferred_config_save_)
+        return;
+    deferred_config_save_ = false;
+    if (!controller_.no_save() && !controller_.config_path().empty())
+    {
+        try
+        {
+            controller_.save_config(controller_.config_path());
+        }
+        catch (...)
+        {
+        }
+    }
 }
 
 nekomote_error WallpaperInstance::check_session()
@@ -768,12 +793,19 @@ RenderFrame WallpaperInstance::interpolate_character_frame(
     }
 
     const std::uint64_t tick = inst->playback().tick_count();
+    const Vec2 cur_origin = controller_.origin();
+    const float cur_scale = controller_.scale();
+
     if (!subtick_.initialized || subtick_.session != inst ||
-        raw.vertices.size() != subtick_.curr_vertices.size())
+        raw.vertices.size() != subtick_.curr_vertices.size() ||
+        raw.index_revision != subtick_.last_index_revision || cur_scale != subtick_.last_scale)
     {
         subtick_.session = inst;
         subtick_.last_tick = tick;
         subtick_.last_source_revision = raw.revision;
+        subtick_.last_index_revision = raw.index_revision;
+        subtick_.last_origin = cur_origin;
+        subtick_.last_scale = cur_scale;
         subtick_.prev_vertices.assign(raw.vertices.begin(), raw.vertices.end());
         subtick_.curr_vertices = subtick_.prev_vertices;
         subtick_.blended_vertices.resize(raw.vertices.size());
@@ -781,9 +813,23 @@ RenderFrame WallpaperInstance::interpolate_character_frame(
     }
     else if (tick != subtick_.last_tick)
     {
+        const bool origin_moved =
+            (cur_origin.x != subtick_.last_origin.x || cur_origin.y != subtick_.last_origin.y);
+        const float dx = controller_.mirror() ? -(cur_origin.x - subtick_.last_origin.x)
+                                              : (cur_origin.x - subtick_.last_origin.x);
+        const float dy = cur_origin.y - subtick_.last_origin.y;
         if (tick == subtick_.last_tick + 1)
         {
             std::swap(subtick_.prev_vertices, subtick_.curr_vertices);
+            // 交互拖拽角色跨越 60Hz 作者帧边界时，同步平移上一作者帧基准坐标，消除 60Hz 锯齿回弹并保留发丝/衣摆亚帧插值。
+            if (origin_moved)
+            {
+                for (auto& v : subtick_.prev_vertices)
+                {
+                    v.x += dx;
+                    v.y += dy;
+                }
+            }
             subtick_.curr_vertices.assign(raw.vertices.begin(), raw.vertices.end());
         }
         else
@@ -793,10 +839,30 @@ RenderFrame WallpaperInstance::interpolate_character_frame(
         }
         subtick_.last_tick = tick;
         subtick_.last_source_revision = raw.revision;
+        subtick_.last_origin = cur_origin;
+    }
+    else if (cur_origin.x != subtick_.last_origin.x || cur_origin.y != subtick_.last_origin.y)
+    {
+        // 非 60Hz tick 期间的交互拖拽平移：直接同步平移前后两帧缓存顶点，实现零延迟跟手且不打断亚帧物理插值。
+        const float dx = controller_.mirror() ? -(cur_origin.x - subtick_.last_origin.x)
+                                              : (cur_origin.x - subtick_.last_origin.x);
+        const float dy = cur_origin.y - subtick_.last_origin.y;
+        for (auto& v : subtick_.prev_vertices)
+        {
+            v.x += dx;
+            v.y += dy;
+        }
+        for (auto& v : subtick_.curr_vertices)
+        {
+            v.x += dx;
+            v.y += dy;
+        }
+        subtick_.last_origin = cur_origin;
+        subtick_.last_source_revision = raw.revision;
     }
     else if (raw.revision != subtick_.last_source_revision)
     {
-        // 非 60Hz tick 触发的几何修订（如用户实时拖拽、滚轮缩放或重置适配）立即对齐零延迟响应。
+        // 点击触发动作或重置状态引起的同 tick 姿态突变：立即对齐至最新顶点。
         subtick_.prev_vertices.assign(raw.vertices.begin(), raw.vertices.end());
         subtick_.curr_vertices = subtick_.prev_vertices;
         subtick_.last_source_revision = raw.revision;
@@ -1174,9 +1240,36 @@ void WallpaperInstance::draw_ui(float dt)
         menu.show_auto_gpu = show_auto_gpu_;
         menu.active_gpu = active_host_gpu_;
         menu.can_exit = can_exit_;
+        const bool was_vol_dragging = panel_.volume_dragging;
+        const float prev_cfg_vol = controller_.config().volume;
+        const bool suppress_drag_save =
+            was_vol_dragging && !controller_.no_save() && !controller_.config_path().empty();
+        if (suppress_drag_save)
+            controller_.set_no_save(true);
         if (auto* p = painter())
-            ui::build_sidebar(ui_context_, *p, controller_.catalog(), controller_, menu,
-                              output_height_);
+        {
+            try
+            {
+                ui::build_sidebar(ui_context_, *p, controller_.catalog(), controller_, menu,
+                                  output_height_);
+            }
+            catch (...)
+            {
+                if (suppress_drag_save)
+                    controller_.set_no_save(false);
+                throw;
+            }
+        }
+        if (suppress_drag_save)
+        {
+            controller_.set_no_save(false);
+            if (std::abs(controller_.config().volume - prev_cfg_vol) > 0.0001f)
+            {
+                deferred_config_save_ = true;
+                deferred_save_deadline_ =
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+            }
+        }
         panel_.sidebar = menu.sidebar;
         panel_.fps_limit = menu.fps_limit;
         panel_.locked = menu.locked;
@@ -1205,6 +1298,8 @@ void WallpaperInstance::draw_ui(float dt)
         const bool volume_changed = std::abs(panel_.volume - menu.volume) > 0.0001f;
         panel_.volume = menu.volume;
         panel_.volume_dragging = menu.volume_dragging;
+        if (was_vol_dragging && !panel_.volume_dragging)
+            flush_deferred_config_save();
         if (muted_changed)
             set_muted(panel_.muted);
         else if (volume_changed && audio_device_)
@@ -1311,9 +1406,20 @@ nekomote_error WallpaperInstance::mouse_scroll(double amount)
         return NEKOMOTE_OK;
     if (panel_.locked)
         return NEKOMOTE_OK;
+    // 高刷滚轮连续缩放期间合并磁盘写入，避免每次滚轮刻度都在渲染线程同步创建临时文件并重命名。
+    const bool defer_scroll_save = !controller_.no_save() && !controller_.config_path().empty();
+    if (defer_scroll_save)
+        controller_.set_no_save(true);
     controller_.zoom_at({ui_context_.mouse_x() - static_cast<float>(output_width_) * .5f,
                          ui_context_.mouse_y() - static_cast<float>(output_height_) * .5f},
                         amount);
+    if (defer_scroll_save)
+    {
+        controller_.set_no_save(false);
+        deferred_config_save_ = true;
+        deferred_save_deadline_ =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    }
     return NEKOMOTE_OK;
 }
 

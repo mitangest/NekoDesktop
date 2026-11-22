@@ -53,13 +53,13 @@ flowchart TD
 2. **Windows 11 24H2 / 26H2+ 分层桌面**：`Progman` 带有 `WS_EX_NOREDIRECTIONBITMAP`，且同时直接持有子窗口 `SHELLDLL_DefView`（桌面图标层）与 `WorkerW`（静态壁纸层）。Vulkan 后端下渲染窗口 `hwnd_` 配置为 **`WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY`**（不启用传统 `WS_EX_LAYERED` / `SetLayeredWindowAttributes` GDI 精灵重定向，避免 1000Hz 鼠标硬件光标锁争用与跨进程 `WM_NCHITTEST`），直接通过 `IDCompositionDevice::CreateTargetForHwnd` 挂载硬件翻转交换链，精确插入在 **`SHELLDLL_DefView` 紧后方、`WorkerW` 前方**。
 3. **传统桌面回退（Win10 / Win11 23H2）**：将 `hwnd_` 挂载至顶层 `WorkerW` 兄弟窗口之下。
 
-### 2.2 `96×96` 动态透明输入拦截层（零框选冲突 & 零跨进程 `WM_NCHITTEST`）
+### 2.2 `InputShieldWorker` 独立线程 DirectComposition `256×256` 输入拦截层
 
-为解决桌面壁纸领域常见的“拖拽角色时桌面出现蓝色框选框、连带拖走重合位置的桌面图标”难题，宿主额外创建了一个 `96×96` 像素、`WS_POPUP | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`（`Alpha = 1/255`，肉眼完全透明）的顶层轻量窗口 `input_hwnd_`：
+为解决桌面壁纸领域常见的“拖拽角色时桌面出现蓝色框选框、连带拖走重合位置的桌面图标”难题，同时彻底消除高刷（`120Hz / 180Hz`）互动期间鼠标事件对渲染主线程的干扰，宿主通过独立工作线程 `InputShieldWorker` 管理一个 `256×256` 像素、`WS_POPUP | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + DirectComposition `1/255` Alpha 表面的顶层零重定向窗口：
 
-- **空白桌面区域**：先执行纯进程内 `O(1)` 包围盒与网格三角形命中检测（`nekomote_wallpaper_hit_test`），未命中时**零系统调用**直接返回，`input_hwnd_` 处于 `SW_HIDE` 隐藏状态，鼠标事件 100% 原生直达 `SysListView32`。
-- **悬停角色或控制面板**：仅在命中角色或面板时，通过纯内存顶层窗口矩形与 `DWMWA_CLOAKED` 遍历确认未被应用窗口遮盖（彻底规避 `WindowFromPoint` 跨进程同步 `WM_NCHITTEST` 阻塞），仅在隐藏转显现瞬间锚定一次 Z 序，随后仅在光标靠近拦截块边缘 `16px` 时低频平移（`SWP_NOZORDER | SWP_NOREDRAW`）；帧等待屏蔽 `QS_MOUSEMOVE` 提前唤醒，消除鼠标划过拦截块时的千赫兹唤醒风暴。
-- **外部框选保护**：若左键最初是在空白桌面按下的（用户正在框选桌面），即使框选途中滑过角色身体，`input_hwnd_` 也保持隐藏绝不中途抢夺焦点。
+- **全进程零 `WS_EX_LAYERED` GDI 精灵**：拦截窗同样采用 `DirectComposition` 零重定向表面，彻底消除悬停角色/控件时 `SetLayeredWindowAttributes` 触发的 `win32k` GDI 精灵锁争用。
+- **渲染主线程零消息唤醒与零 DWM IPC**：互动期间 1000Hz 鼠标触发的 `WM_NCHITTEST`、`WM_SETCURSOR`、`WM_MOUSEMOVE`、`SetWindowPos` 以及 `DwmGetWindowAttribute` 顶层遮挡窗口枚举 100% 运行在 `InputShieldWorker` 线程；渲染主线程仅读取纯内存缓存矩形并按精确帧节拍批量消费按键/滚轮事件，使互动时的帧定时精度与静置状态完全一致。
+- **空白桌面透传与外部框选保护**：未命中角色或控件时拦截窗处于 `SW_HIDE` 隐藏状态，鼠标事件 100% 原生直达 `SysListView32`；若左键最初是在空白桌面按下的（正在框选桌面），即使滑过角色也保持隐藏绝不中途抢夺焦点。
 
 ### 2.3 零内核唤醒风暴的全局目光跟随
 

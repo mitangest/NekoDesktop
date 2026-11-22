@@ -11,6 +11,7 @@
 
 #include <nekomote/abi.h>
 
+#include <chrono>
 #include <filesystem>
 #include <future>
 #include <memory>
@@ -142,6 +143,7 @@ class WallpaperInstance
     void handle_switch_poll();
     void handle_background_poll();
     nekomote_error check_session();
+    void flush_deferred_config_save() noexcept;
     RenderFrame interpolate_character_frame(const application::SessionInstance* inst,
                                             RenderFrame raw);
 
@@ -211,7 +213,10 @@ class WallpaperInstance
         const application::SessionInstance* session{nullptr};
         std::uint64_t last_tick{0};
         std::uint64_t last_source_revision{0};
+        std::uint64_t last_index_revision{0};
         std::uint64_t synthetic_revision{1};
+        Vec2 last_origin{};
+        float last_scale{1.0f};
         std::shared_ptr<const FrameProducer> producer = std::make_shared<FrameProducer>();
         std::vector<RenderVertex> prev_vertices;
         std::vector<RenderVertex> curr_vertices;
@@ -224,8 +229,13 @@ class WallpaperInstance
             initialized = false;
             last_tick = 0;
             last_source_revision = 0;
+            last_index_revision = 0;
+            last_origin = {};
+            last_scale = 1.0f;
         }
     } subtick_;
+    bool deferred_config_save_{false};
+    std::chrono::steady_clock::time_point deferred_save_deadline_{};
     std::string error_string_;
 };
 

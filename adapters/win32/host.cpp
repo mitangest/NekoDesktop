@@ -17,6 +17,12 @@
 #include <shellapi.h>
 
 #if defined(NEKOMOTE_HAS_VULKAN)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+#include <d3d11.h>
+#include <dcomp.h>
+#include <dxgi1_2.h>
+#pragma GCC diagnostic pop
 #include "dcomp_vk_presenter.hpp"
 #endif
 
@@ -587,27 +593,27 @@ bool is_desktop_surface_window(HWND hwnd, HWND our_hwnd, HWND our_shield) noexce
     return false;
 }
 
-// 纯内存 Z 序窗口几何遍历：不调用 WindowFromPoint，彻底杜绝向第三方窗口或 explorer.exe 发送同步跨进程 WM_NCHITTEST 消息。
-bool is_point_covered_above_desktop(POINT pt, HWND desktop_anchor, HWND progman, HWND our_hwnd,
-                                    HWND our_shield, HWND our_control) noexcept
+// 枚举桌面层上方所有可见、非挂起 (DWMWA_CLOAKED) 的窗口矩形。仅在独立输入拦截线程低频调用，
+// 彻底杜绝在 120Hz/180Hz 渲染主线程逐帧执行同步 DwmGetWindowAttribute 跨进程 IPC。
+void collect_covering_rects_above_desktop(HWND desktop_anchor, HWND progman, HWND our_hwnd,
+                                          HWND our_shield, HWND our_control,
+                                          std::vector<RECT>& out_rects) noexcept
 {
+    out_rects.clear();
+    if (!progman && !desktop_anchor)
+        return;
     int guard = 0;
     for (HWND cur = ::GetTopWindow(nullptr); cur && guard < 512;
          cur = ::GetWindow(cur, GW_HWNDNEXT), ++guard)
     {
         if (cur == desktop_anchor || cur == progman)
-            return false;
+            break;
         if (cur == our_hwnd || cur == our_shield || cur == our_control)
             continue;
         if (!::IsWindowVisible(cur) || ::IsIconic(cur))
             continue;
-
-        RECT rc{};
-        if (!::GetWindowRect(cur, &rc) || !::PtInRect(&rc, pt))
-            continue;
-
         if (is_desktop_surface_window(cur, our_hwnd, our_shield))
-            return false;
+            break;
 
         const LONG_PTR ex = ::GetWindowLongPtrW(cur, GWL_EXSTYLE);
         if ((ex & WS_EX_TRANSPARENT) != 0)
@@ -624,6 +630,10 @@ bool is_point_covered_above_desktop(POINT pt, HWND desktop_anchor, HWND progman,
             }
         }
 
+        RECT rc{};
+        if (!::GetWindowRect(cur, &rc) || rc.right <= rc.left || rc.bottom <= rc.top)
+            continue;
+
         DWORD cloaked = 0;
         if (SUCCEEDED(::DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
             cloaked != 0)
@@ -639,13 +649,602 @@ bool is_point_covered_above_desktop(POINT pt, HWND desktop_anchor, HWND progman,
             ext_rc.top -= 4;
             ext_rc.right += 4;
             ext_rc.bottom += 4;
-            if (!::PtInRect(&ext_rc, pt))
-                continue;
+            out_rects.push_back(ext_rc);
         }
-        return true;
+        else
+        {
+            out_rects.push_back(rc);
+        }
     }
-    return false;
 }
+
+struct InputShieldEvent
+{
+    enum class Kind : uint8_t
+    {
+        ButtonDown,
+        ButtonUp,
+        Wheel,
+    };
+    Kind kind = Kind::ButtonDown;
+    POINT screen_pt{};
+    short wheel_delta = 0;
+    uint64_t timestamp_ms = 0;
+};
+
+// 独立桌面输入拦截工作线程：拥有 256x256 DirectComposition 零重定向透明拦截窗 (WS_EX_NOREDIRECTIONBITMAP)，
+// 将互动期间 1000Hz 硬件鼠标触发的 WM_NCHITTEST / WM_SETCURSOR / WM_MOUSEMOVE、SetWindowPos 与 DWM 遮挡查询
+// 100% 隔离在工作线程内，使 Vulkan 高刷渲染主线程在互动时与静置时一样保持零消息打断的锁相节拍。
+class InputShieldWorker
+{
+  public:
+    static constexpr int kShieldSize = 256;
+    static constexpr int kShieldHalf = kShieldSize / 2;
+    static constexpr int kShieldMargin = 48;
+
+    InputShieldWorker() = default;
+    ~InputShieldWorker()
+    {
+        shutdown();
+    }
+    InputShieldWorker(const InputShieldWorker&) = delete;
+    InputShieldWorker& operator=(const InputShieldWorker&) = delete;
+
+    void start(POINT initial_pos, HWND desktop_anchor, HWND progman, HWND render_hwnd,
+               HWND control_hwnd, HANDLE idle_wake_timer)
+    {
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            desktop_anchor_ = desktop_anchor;
+            progman_ = progman;
+            render_hwnd_ = render_hwnd;
+            control_hwnd_ = control_hwnd;
+            idle_wake_timer_ = idle_wake_timer;
+            desired_pt_ = initial_pos;
+            rescan_requested_ = true;
+            if (started_)
+            {
+                if (wakeup_event_)
+                    ::SetEvent(wakeup_event_);
+                return;
+            }
+            stopping_ = false;
+            desired_visible_ = false;
+            wakeup_event_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!wakeup_event_)
+                return;
+            started_ = true;
+        }
+        worker_ = std::thread(&InputShieldWorker::thread_main, this);
+    }
+
+    void update_context(HWND desktop_anchor, HWND progman, HWND render_hwnd, HWND control_hwnd,
+                        HANDLE idle_wake_timer) noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!started_ || stopping_)
+                return;
+            desktop_anchor_ = desktop_anchor;
+            progman_ = progman;
+            render_hwnd_ = render_hwnd;
+            control_hwnd_ = control_hwnd;
+            idle_wake_timer_ = idle_wake_timer;
+            rescan_requested_ = true;
+        }
+        if (wakeup_event_)
+            ::SetEvent(wakeup_event_);
+    }
+
+    void update_target(bool want_visible, POINT pt, HWND desktop_anchor, HWND progman) noexcept
+    {
+        bool need_wake = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!started_ || stopping_)
+                return;
+            desktop_anchor_ = desktop_anchor;
+            progman_ = progman;
+            desired_pt_ = pt;
+            if (desired_visible_ != want_visible)
+            {
+                desired_visible_ = want_visible;
+                need_wake = true;
+            }
+            else if (want_visible && !button_held_.load(std::memory_order_relaxed))
+            {
+                const int sx = shield_x_.load(std::memory_order_relaxed);
+                const int sy = shield_y_.load(std::memory_order_relaxed);
+                if (!visible_.load(std::memory_order_relaxed) || pt.x < sx + kShieldMargin ||
+                    pt.x >= sx + kShieldSize - kShieldMargin || pt.y < sy + kShieldMargin ||
+                    pt.y >= sy + kShieldSize - kShieldMargin)
+                {
+                    need_wake = true;
+                }
+            }
+        }
+        if (need_wake && wakeup_event_)
+            ::SetEvent(wakeup_event_);
+    }
+
+    void hide() noexcept
+    {
+        bool need_wake = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!started_ || stopping_)
+                return;
+            if (desired_visible_ || visible_.load(std::memory_order_relaxed))
+            {
+                desired_visible_ = false;
+                need_wake = true;
+            }
+        }
+        if (need_wake && wakeup_event_)
+            ::SetEvent(wakeup_event_);
+    }
+
+    void request_cover_rescan() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!started_ || stopping_)
+                return;
+            rescan_requested_ = true;
+        }
+        if (wakeup_event_)
+            ::SetEvent(wakeup_event_);
+    }
+
+    void set_render_idle(bool idle) noexcept
+    {
+        render_idle_.store(idle, std::memory_order_relaxed);
+    }
+
+    bool is_visible() const noexcept
+    {
+        return visible_.load(std::memory_order_acquire);
+    }
+
+    bool is_button_held() const noexcept
+    {
+        return button_held_.load(std::memory_order_acquire);
+    }
+
+    HWND hwnd() const noexcept
+    {
+        return shield_hwnd_.load(std::memory_order_acquire);
+    }
+
+    bool is_point_covered(POINT pt) const noexcept
+    {
+        std::lock_guard<std::mutex> lock(cover_mutex_);
+        for (const RECT& rc : cover_rects_)
+        {
+            if (::PtInRect(&rc, pt))
+                return true;
+        }
+        return false;
+    }
+
+    void drain_events(std::vector<InputShieldEvent>& out)
+    {
+        out.clear();
+        std::lock_guard<std::mutex> lock(event_mutex_);
+        if (!events_.empty())
+            out.swap(events_);
+    }
+
+    void shutdown() noexcept
+    {
+        HANDLE wake = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!started_)
+                return;
+            stopping_ = true;
+            desired_visible_ = false;
+            wake = wakeup_event_;
+        }
+        if (wake)
+            ::SetEvent(wake);
+        if (worker_.joinable())
+            worker_.join();
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (wakeup_event_)
+        {
+            ::CloseHandle(wakeup_event_);
+            wakeup_event_ = nullptr;
+        }
+        started_ = false;
+        stopping_ = false;
+        visible_.store(false, std::memory_order_release);
+        button_held_.store(false, std::memory_order_release);
+        shield_hwnd_.store(nullptr, std::memory_order_release);
+    }
+
+  private:
+    static LRESULT CALLBACK shield_wnd_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp) noexcept
+    {
+        if (msg == WM_NCCREATE)
+        {
+            const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+            ::SetWindowLongPtrW(window, GWLP_USERDATA,
+                                reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        auto* self = reinterpret_cast<InputShieldWorker*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (self)
+            return self->handle_window_message(window, msg, wp, lp);
+        return ::DefWindowProcW(window, msg, wp, lp);
+    }
+
+    void wake_render_if_idle() noexcept
+    {
+        if (!render_idle_.load(std::memory_order_relaxed))
+            return;
+        HANDLE timer = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            timer = idle_wake_timer_;
+        }
+        if (timer)
+        {
+            LARGE_INTEGER due{};
+            due.QuadPart = -1;
+            (void)::SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+        }
+    }
+
+    void push_event(InputShieldEvent ev) noexcept
+    {
+        try
+        {
+            std::lock_guard<std::mutex> lock(event_mutex_);
+            if (events_.size() < 256)
+                events_.push_back(ev);
+        }
+        catch (...)
+        {
+        }
+        wake_render_if_idle();
+    }
+
+    LRESULT handle_window_message(HWND window, UINT msg, WPARAM wp, LPARAM lp) noexcept
+    {
+        switch (msg)
+        {
+            case WM_NCHITTEST:
+                return HTCLIENT;
+            case WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE;
+            case WM_SETCURSOR:
+                if (arrow_cursor_)
+                    ::SetCursor(arrow_cursor_);
+                return TRUE;
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_LBUTTONDOWN:
+            {
+                POINT pt{};
+                ::GetCursorPos(&pt);
+                button_held_.store(true, std::memory_order_release);
+                ::SetCapture(window);
+                push_event({InputShieldEvent::Kind::ButtonDown, pt, 0, timestamp_ms()});
+                return 0;
+            }
+            case WM_MOUSEMOVE:
+                return 0;
+            case WM_LBUTTONUP:
+            {
+                POINT pt{};
+                ::GetCursorPos(&pt);
+                const bool was_held = button_held_.exchange(false, std::memory_order_acq_rel);
+                if (::GetCapture() == window)
+                    ::ReleaseCapture();
+                if (was_held)
+                    push_event({InputShieldEvent::Kind::ButtonUp, pt, 0, timestamp_ms()});
+                return 0;
+            }
+            case WM_CAPTURECHANGED:
+                if (reinterpret_cast<HWND>(lp) != window &&
+                    button_held_.exchange(false, std::memory_order_acq_rel))
+                {
+                    POINT pt{};
+                    ::GetCursorPos(&pt);
+                    push_event({InputShieldEvent::Kind::ButtonUp, pt, 0, timestamp_ms()});
+                }
+                return 0;
+            case WM_MOUSEWHEEL:
+            {
+                POINT pt{};
+                ::GetCursorPos(&pt);
+                const auto delta = static_cast<short>((wp >> 16U) & 0xffffU);
+                if (delta != 0)
+                    push_event({InputShieldEvent::Kind::Wheel, pt, delta, timestamp_ms()});
+                return 0;
+            }
+            default:
+                break;
+        }
+        return ::DefWindowProcW(window, msg, wp, lp);
+    }
+
+    void thread_main() noexcept
+    {
+        arrow_cursor_ =
+            ::LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(32512)));
+
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &InputShieldWorker::shield_wnd_proc;
+        wc.hInstance = ::GetModuleHandleW(nullptr);
+        wc.lpszClassName = kInputShieldClass;
+        (void)::RegisterClassExW(&wc);
+
+        POINT init_pt{};
+        HWND anchor = nullptr;
+        HWND progman = nullptr;
+        HWND render_hwnd = nullptr;
+        HWND control_hwnd = nullptr;
+        HANDLE wake_evt = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            init_pt = desired_pt_;
+            anchor = desktop_anchor_;
+            progman = progman_;
+            render_hwnd = render_hwnd_;
+            control_hwnd = control_hwnd_;
+            wake_evt = wakeup_event_;
+        }
+
+        HWND hwnd = nullptr;
+#if defined(NEKOMOTE_HAS_VULKAN)
+        ID3D11Device* d3d = nullptr;
+        ID3D11DeviceContext* d3d_ctx = nullptr;
+        IDXGIDevice* dxgi = nullptr;
+        IDCompositionDevice* dcomp = nullptr;
+        IDCompositionTarget* dcomp_target = nullptr;
+        IDCompositionVisual* dcomp_visual = nullptr;
+        IDCompositionSurface* dcomp_surface = nullptr;
+
+        // 优先创建零 GDI 重定向表面的 DirectComposition 1/255 Alpha 拦截窗，彻底消除传统 WS_EX_LAYERED GDI 精灵锁争用。
+        hwnd = ::CreateWindowExW(
+            static_cast<DWORD>(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE),
+            kInputShieldClass, L"NekoMoteInputShield", WS_POPUP, init_pt.x, init_pt.y, kShieldSize,
+            kShieldSize, nullptr, nullptr, wc.hInstance, this);
+        bool dcomp_ready = false;
+        if (hwnd)
+        {
+            if (SUCCEEDED(::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                              D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                                              D3D11_SDK_VERSION, &d3d, nullptr, &d3d_ctx)) &&
+                d3d && d3d_ctx &&
+                SUCCEEDED(d3d->QueryInterface(__uuidof(IDXGIDevice),
+                                              reinterpret_cast<void**>(&dxgi))) &&
+                dxgi &&
+                SUCCEEDED(::DCompositionCreateDevice(dxgi, __uuidof(IDCompositionDevice),
+                                                     reinterpret_cast<void**>(&dcomp))) &&
+                dcomp &&
+                SUCCEEDED(dcomp->CreateTargetForHwnd(hwnd, TRUE, &dcomp_target)) &&
+                dcomp_target && SUCCEEDED(dcomp->CreateVisual(&dcomp_visual)) && dcomp_visual &&
+                SUCCEEDED(dcomp->CreateSurface(kShieldSize, kShieldSize, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                               DXGI_ALPHA_MODE_PREMULTIPLIED, &dcomp_surface)) &&
+                dcomp_surface)
+            {
+                ID3D11Texture2D* surf_tex = nullptr;
+                POINT surf_off{};
+                if (SUCCEEDED(dcomp_surface->BeginDraw(nullptr, __uuidof(ID3D11Texture2D),
+                                                       reinterpret_cast<void**>(&surf_tex),
+                                                       &surf_off)) &&
+                    surf_tex)
+                {
+                    std::vector<uint32_t> alpha_px(
+                        static_cast<std::size_t>(kShieldSize) *
+                            static_cast<std::size_t>(kShieldSize),
+                        0x01000000U);
+                    const D3D11_BOX box{
+                        static_cast<UINT>(surf_off.x),
+                        static_cast<UINT>(surf_off.y),
+                        0U,
+                        static_cast<UINT>(surf_off.x + kShieldSize),
+                        static_cast<UINT>(surf_off.y + kShieldSize),
+                        1U};
+                    d3d_ctx->UpdateSubresource(surf_tex, 0, &box, alpha_px.data(),
+                                               static_cast<UINT>(kShieldSize * 4), 0);
+                    surf_tex->Release();
+                    (void)dcomp_surface->EndDraw();
+                    if (SUCCEEDED(dcomp_visual->SetContent(dcomp_surface)) &&
+                        SUCCEEDED(dcomp_target->SetRoot(dcomp_visual)) &&
+                        SUCCEEDED(dcomp->Commit()))
+                    {
+                        dcomp_ready = true;
+                    }
+                }
+            }
+            if (!dcomp_ready)
+            {
+                ::DestroyWindow(hwnd);
+                hwnd = nullptr;
+            }
+        }
+#endif
+        if (!hwnd)
+        {
+            hwnd = ::CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                     kInputShieldClass, L"NekoMoteInputShield", WS_POPUP, init_pt.x,
+                                     init_pt.y, kShieldSize, kShieldSize, nullptr, nullptr,
+                                     wc.hInstance, this);
+            if (hwnd)
+                (void)::SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+        }
+
+        shield_hwnd_.store(hwnd, std::memory_order_release);
+        std::vector<RECT> scratch_rects;
+        scratch_rects.reserve(32);
+        collect_covering_rects_above_desktop(anchor, progman, render_hwnd, hwnd, control_hwnd,
+                                             scratch_rects);
+        {
+            std::lock_guard<std::mutex> lock(cover_mutex_);
+            cover_rects_ = scratch_rects;
+        }
+        auto next_scan = Clock::now() + std::chrono::milliseconds(80);
+
+        for (;;)
+        {
+            MSG msg{};
+            while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+            {
+                if (msg.message == WM_QUIT)
+                    break;
+                ::TranslateMessage(&msg);
+                ::DispatchMessageW(&msg);
+            }
+
+            bool stopping = false;
+            bool want_vis = false;
+            bool force_scan = false;
+            POINT target_pt{};
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                stopping = stopping_;
+                want_vis = desired_visible_;
+                target_pt = desired_pt_;
+                anchor = desktop_anchor_;
+                progman = progman_;
+                render_hwnd = render_hwnd_;
+                control_hwnd = control_hwnd_;
+                force_scan = rescan_requested_;
+                rescan_requested_ = false;
+            }
+            if (stopping)
+                break;
+
+            const bool held = button_held_.load(std::memory_order_acquire);
+            const bool effective_vis = want_vis || held;
+            const bool cur_vis = visible_.load(std::memory_order_relaxed);
+
+            if (hwnd)
+            {
+                if (!effective_vis)
+                {
+                    if (cur_vis)
+                    {
+                        ::ShowWindow(hwnd, SW_HIDE);
+                        visible_.store(false, std::memory_order_release);
+                    }
+                }
+                else if (!cur_vis)
+                {
+                    const int sx = static_cast<int>(target_pt.x) - kShieldHalf;
+                    const int sy = static_cast<int>(target_pt.y) - kShieldHalf;
+                    HWND ref_anchor = anchor ? anchor : progman;
+                    HWND prev = ref_anchor ? ::GetWindow(ref_anchor, GW_HWNDPREV) : nullptr;
+                    while (prev && prev == hwnd)
+                        prev = ::GetWindow(prev, GW_HWNDPREV);
+                    (void)::SetWindowPos(hwnd, prev ? prev : HWND_TOP, sx, sy, kShieldSize,
+                                         kShieldSize,
+                                         SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING);
+                    shield_x_.store(sx, std::memory_order_relaxed);
+                    shield_y_.store(sy, std::memory_order_relaxed);
+                    visible_.store(true, std::memory_order_release);
+                }
+                else if (!held)
+                {
+                    const int cur_x = shield_x_.load(std::memory_order_relaxed);
+                    const int cur_y = shield_y_.load(std::memory_order_relaxed);
+                    if (target_pt.x < cur_x + kShieldMargin ||
+                        target_pt.x >= cur_x + kShieldSize - kShieldMargin ||
+                        target_pt.y < cur_y + kShieldMargin ||
+                        target_pt.y >= cur_y + kShieldSize - kShieldMargin)
+                    {
+                        const int sx = static_cast<int>(target_pt.x) - kShieldHalf;
+                        const int sy = static_cast<int>(target_pt.y) - kShieldHalf;
+                        (void)::SetWindowPos(hwnd, nullptr, sx, sy, kShieldSize, kShieldSize,
+                                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE |
+                                                 SWP_NOSENDCHANGING | SWP_NOREDRAW);
+                        shield_x_.store(sx, std::memory_order_relaxed);
+                        shield_y_.store(sy, std::memory_order_relaxed);
+                    }
+                }
+            }
+
+            const auto now = Clock::now();
+            if (force_scan || now >= next_scan)
+            {
+                next_scan = now + std::chrono::milliseconds(80);
+                collect_covering_rects_above_desktop(anchor, progman, render_hwnd, hwnd,
+                                                     control_hwnd, scratch_rects);
+                std::lock_guard<std::mutex> lock(cover_mutex_);
+                cover_rects_ = scratch_rects;
+            }
+
+            const DWORD timeout_ms = visible_.load(std::memory_order_relaxed) ? 80u : 200u;
+            if (wake_evt)
+            {
+                (void)::MsgWaitForMultipleObjectsEx(1, &wake_evt, timeout_ms, QS_ALLINPUT,
+                                                    MWMO_INPUTAVAILABLE);
+            }
+        }
+
+        if (hwnd && ::IsWindow(hwnd))
+        {
+            if (::GetCapture() == hwnd)
+                ::ReleaseCapture();
+            ::ShowWindow(hwnd, SW_HIDE);
+            ::DestroyWindow(hwnd);
+        }
+        shield_hwnd_.store(nullptr, std::memory_order_release);
+#if defined(NEKOMOTE_HAS_VULKAN)
+        if (dcomp_target)
+            (void)dcomp_target->SetRoot(nullptr);
+        if (dcomp)
+            (void)dcomp->Commit();
+        if (dcomp_surface)
+            dcomp_surface->Release();
+        if (dcomp_visual)
+            dcomp_visual->Release();
+        if (dcomp_target)
+            dcomp_target->Release();
+        if (dcomp)
+            dcomp->Release();
+        if (dxgi)
+            dxgi->Release();
+        if (d3d_ctx)
+            d3d_ctx->Release();
+        if (d3d)
+            d3d->Release();
+#endif
+    }
+
+    std::mutex state_mutex_;
+    HANDLE wakeup_event_ = nullptr;
+    HANDLE idle_wake_timer_ = nullptr;
+    std::thread worker_;
+    HCURSOR arrow_cursor_ = nullptr;
+    HWND desktop_anchor_ = nullptr;
+    HWND progman_ = nullptr;
+    HWND render_hwnd_ = nullptr;
+    HWND control_hwnd_ = nullptr;
+    POINT desired_pt_{};
+    bool started_ = false;
+    bool stopping_ = false;
+    bool desired_visible_ = false;
+    bool rescan_requested_ = false;
+
+    std::atomic<HWND> shield_hwnd_{nullptr};
+    std::atomic<bool> visible_{false};
+    std::atomic<bool> button_held_{false};
+    std::atomic<bool> render_idle_{false};
+    std::atomic<int> shield_x_{-10000};
+    std::atomic<int> shield_y_{-10000};
+
+    mutable std::mutex cover_mutex_;
+    std::vector<RECT> cover_rects_;
+
+    std::mutex event_mutex_;
+    std::vector<InputShieldEvent> events_;
+};
 
 HICON create_tray_hicon(const std::string& assets_dir)
 {
@@ -872,6 +1471,7 @@ class Host::Impl
         uninstall_occlusion_hooks();
         if (active_instance_ == this)
             active_instance_ = nullptr;
+        input_shield_.shutdown();
         if (frame_timer_)
         {
             ::CloseHandle(frame_timer_);
@@ -945,6 +1545,7 @@ class Host::Impl
     void execute_tray_command(UINT cmd);
 
     void flush_coalesced_pointer();
+    void drain_shield_events();
     void forward_gaze_position(POINT pt);
     void update_input_shield(POINT pt);
     void update_mascot_click_through(double local_x, double local_y);
@@ -965,7 +1566,6 @@ class Host::Impl
     DesktopHostTarget desktop_target_{};
     HWND control_hwnd_ = nullptr;
     HWND hwnd_ = nullptr;
-    HWND input_hwnd_ = nullptr;
     HDC dc_ = nullptr;
     HGLRC gl_context_ = nullptr;
 #if defined(NEKOMOTE_HAS_VULKAN)
@@ -981,6 +1581,8 @@ class Host::Impl
     UINT taskbar_created_msg_ = 0;
     HICON custom_tray_icon_ = nullptr;
     TrayIconWorker tray_worker_;
+    InputShieldWorker input_shield_;
+    std::vector<InputShieldEvent> drained_shield_events_;
     bool tray_added_ = false;
     bool desktop_attached_ = false;
     bool recreating_window_ = false;
@@ -997,10 +1599,7 @@ class Host::Impl
     bool idle_wait_ = false;
     bool pointer_inside_ = false;
     bool interactive_button_held_ = false;
-    bool input_shield_visible_ = false;
     bool mascot_transparent_input_ = false;
-    int shield_x_ = -10000;
-    int shield_y_ = -10000;
     int last_character_index_ = -1;
     POINT last_polled_cursor_{-32000, -32000};
 
@@ -1035,7 +1634,7 @@ LRESULT CALLBACK Host::Impl::wnd_proc(HWND window, UINT msg, WPARAM wp, LPARAM l
 
 LRESULT Host::Impl::handle_message(HWND window, UINT msg, WPARAM wp, LPARAM lp) noexcept
 {
-    if (window == input_hwnd_ || (options_.mode == HostMode::mascot && window == hwnd_))
+    if (options_.mode == HostMode::mascot && window == hwnd_)
     {
         switch (msg)
         {
@@ -1045,16 +1644,6 @@ LRESULT Host::Impl::handle_message(HWND window, UINT msg, WPARAM wp, LPARAM lp) 
                 ::SetCursor(
                     ::LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(static_cast<ULONG_PTR>(32512))));
                 return TRUE;
-            case WM_ERASEBKGND:
-                if (window == input_hwnd_)
-                {
-                    RECT rc{};
-                    ::GetClientRect(window, &rc);
-                    (void)::FillRect(reinterpret_cast<HDC>(wp), &rc,
-                                     static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH)));
-                    return 1;
-                }
-                break;
             case WM_LBUTTONDOWN:
                 try
                 {
@@ -1308,6 +1897,7 @@ void CALLBACK Host::Impl::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, 
         // 最小化动画起始瞬间即忽略该遮挡窗口，实现零延迟立刻恢复桌面渲染。
         self->minimizing_hwnd_ = hwnd;
         self->occlusion_dirty_ = true;
+        self->input_shield_.request_cover_rescan();
         return;
     }
     if (event == EVENT_SYSTEM_MINIMIZEEND)
@@ -1315,11 +1905,13 @@ void CALLBACK Host::Impl::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, 
         if (self->minimizing_hwnd_ == hwnd)
             self->minimizing_hwnd_ = nullptr;
         self->occlusion_dirty_ = true;
+        self->input_shield_.request_cover_rescan();
         return;
     }
     if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MOVESIZEEND)
     {
         self->occlusion_dirty_ = true;
+        self->input_shield_.request_cover_rescan();
     }
 }
 
@@ -1365,7 +1957,9 @@ bool Host::Impl::is_output_occluded() const noexcept
         if (w == desktop_target_.progman || w == desktop_target_.parent_hwnd ||
             (desktop_root && w == desktop_root))
             break;
-        if (w == hwnd_ || w == input_hwnd_ || w == control_hwnd_ || w == minimizing_hwnd_)
+        const HWND shield_hwnd = input_shield_.hwnd();
+        if (w == hwnd_ || (shield_hwnd && w == shield_hwnd) || w == control_hwnd_ ||
+            w == minimizing_hwnd_)
             continue;
         if (!::IsWindowVisible(w) || ::IsIconic(w))
             continue;
@@ -1554,9 +2148,7 @@ void Host::Impl::create_window(const DesktopHostTarget* pre_resolved)
     }
     catch (...)
     {
-        if (input_hwnd_ && ::IsWindow(input_hwnd_))
-            ::DestroyWindow(input_hwnd_);
-        input_hwnd_ = nullptr;
+        input_shield_.hide();
         if (hwnd_ && ::IsWindow(hwnd_))
             ::DestroyWindow(hwnd_);
         hwnd_ = nullptr;
@@ -1600,35 +2192,19 @@ void Host::Impl::create_input_shield()
         !options_.capture.empty() || !desktop_target_.progman)
         return;
 
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = &Impl::wnd_proc;
-    wc.hInstance = ::GetModuleHandleW(nullptr);
-    wc.hbrBackground = static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH));
-    wc.lpszClassName = kInputShieldClass;
-    (void)::RegisterClassExW(&wc);
+    HWND desktop_anchor =
+        desktop_target_.def_view ? ::GetAncestor(desktop_target_.def_view, GA_ROOT) : nullptr;
+    if (!desktop_anchor)
+        desktop_anchor = desktop_target_.progman;
 
-    // 96x96 顶层超轻量透明拦截块（Alpha=1/255 视觉完全不可见），置于普通应用窗口底部、桌面层上方：
-    // 平时隐藏（SW_HIDE）零开销透传给桌面图标与框选；仅当指针位于露出的角色或 UI 控件上时显现，
-    // 并仅在光标靠近边缘时低频平移，大幅降低鼠标移动期间 SetWindowPos 触发的 DWM 分层树重算开销。
-    const DWORD ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    input_hwnd_ = ::CreateWindowExW(ex_style, kInputShieldClass, L"NekoMoteInputShield", WS_POPUP,
-                                    output_.x, output_.y, 96, 96, nullptr, nullptr, wc.hInstance,
-                                    this);
-    if (!input_hwnd_)
-    {
-        std::fprintf(stderr, "[win32] warning: cannot create input shield (err=%lu)\n",
-                     ::GetLastError());
-        return;
-    }
-
-    input_shield_visible_ = false;
-    (void)::SetLayeredWindowAttributes(input_hwnd_, 0, 1, LWA_ALPHA);
+    input_shield_.start(POINT{output_.x, output_.y}, desktop_anchor, desktop_target_.progman, hwnd_,
+                        control_hwnd_, frame_timer_);
 }
 
 void Host::Impl::destroy_graphics_and_windows() noexcept
 {
     interactive_button_held_ = false;
+    input_shield_.hide();
 #if defined(NEKOMOTE_HAS_VULKAN)
     if (vk_presenter_.device())
         vkDeviceWaitIdle(vk_presenter_.device());
@@ -1651,12 +2227,6 @@ void Host::Impl::destroy_graphics_and_windows() noexcept
     {
         ::ReleaseDC(hwnd_, dc_);
         dc_ = nullptr;
-    }
-    if (input_hwnd_)
-    {
-        if (::IsWindow(input_hwnd_))
-            ::DestroyWindow(input_hwnd_);
-        input_hwnd_ = nullptr;
     }
     if (hwnd_)
     {
@@ -1685,7 +2255,7 @@ void Host::Impl::recover_desktop_or_graphics(bool force_full_rebuild) noexcept
     } guard{recreating_window_};
     recreating_window_ = true;
     interactive_button_held_ = false;
-    input_shield_visible_ = false;
+    input_shield_.hide();
     pointer_inside_ = false;
 
     DesktopHostTarget probed_target{};
@@ -1696,8 +2266,7 @@ void Host::Impl::recover_desktop_or_graphics(bool force_full_rebuild) noexcept
         {
             // Explorer 正在重启或桌面壳层尚未完成创建 SHELLDLL_DefView：保留现有 Vulkan 设备与角色实例，
             // 500ms 后无阻塞重试，避免在桌面未就绪时误销毁上下文或阻塞消息泵。
-            if (input_hwnd_ && ::IsWindow(input_hwnd_))
-                ::ShowWindow(input_hwnd_, SW_HIDE);
+            input_shield_.hide();
             need_desktop_reattach_ = true;
             return;
         }
@@ -1711,9 +2280,7 @@ void Host::Impl::recover_desktop_or_graphics(bool force_full_rebuild) noexcept
     {
         try
         {
-            if (input_hwnd_ && ::IsWindow(input_hwnd_))
-                ::DestroyWindow(input_hwnd_);
-            input_hwnd_ = nullptr;
+            input_shield_.hide();
             if (hwnd_ && ::IsWindow(hwnd_))
                 ::DestroyWindow(hwnd_);
             hwnd_ = nullptr;
@@ -1970,11 +2537,7 @@ void Host::Impl::switch_output(const std::string& output_name)
         (void)::SetWindowPos(hwnd_, desktop_target_.insert_after, static_cast<int>(pt.x),
                              static_cast<int>(pt.y), width_, height_,
                              SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if (input_hwnd_ && input_shield_visible_)
-        {
-            ::ShowWindow(input_hwnd_, SW_HIDE);
-            input_shield_visible_ = false;
-        }
+        input_shield_.hide();
         if (desktop_target_.progman)
             (void)::RedrawWindow(desktop_target_.progman, nullptr, nullptr,
                                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
@@ -2365,11 +2928,16 @@ void Host::Impl::forward_gaze_position(POINT pt)
 
 void Host::Impl::update_input_shield(POINT pt)
 {
-    if (options_.mode != HostMode::wallpaper || !input_hwnd_ || !wallpaper_)
+    if (options_.mode != HostMode::wallpaper || !wallpaper_)
         return;
 
+    HWND desktop_anchor =
+        desktop_target_.def_view ? ::GetAncestor(desktop_target_.def_view, GA_ROOT) : nullptr;
+    if (!desktop_anchor)
+        desktop_anchor = desktop_target_.progman;
+
     bool want_visible = false;
-    if (interactive_button_held_)
+    if (interactive_button_held_ || input_shield_.is_button_held())
     {
         want_visible = true;
     }
@@ -2378,75 +2946,57 @@ void Host::Impl::update_input_shield(POINT pt)
         // 若鼠标左键是在空白桌面（拦截块未显示时）按下的，说明用户正在框选桌面或拖拽桌面图标，保持隐藏不打断；
         // 若拦截块已处于显示状态（鼠标原本就悬停在角色或控件上），按下左键时必须继续保持显示以接收 WM_LBUTTONDOWN。
         const bool external_drag_in_progress =
-            (!input_shield_visible_ && ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)) ||
+            (!input_shield_.is_visible() && ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)) ||
             ((::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
         const bool inside_monitor = pt.x >= output_.x && pt.x < output_.x + width_ &&
                                     pt.y >= output_.y && pt.y < output_.y + height_;
         if (!external_drag_in_progress && inside_monitor)
         {
-            // 先执行纯进程内 O(1) 包围盒 + 网格三角形命中检测（空白桌面区域零系统调用直接返回）；
-            // 仅当确实位于角色或 UI 控件上时才遍历顶层窗口几何矩形判断遮挡，彻底规避 WindowFromPoint 跨进程 WM_NCHITTEST。
+            // 纯内存 O(1) 包围盒 + 网格三角形命中测试 + 工作线程缓存矩形比对，渲染主线程全程零系统调用与零 DWM IPC。
             const double lx = static_cast<double>(pt.x - output_.x);
             const double ly = static_cast<double>(pt.y - output_.y);
             if (nekomote_wallpaper_hit_test(wallpaper_, lx, ly) != NEKOMOTE_HIT_NONE)
-            {
-                HWND desktop_anchor = desktop_target_.def_view
-                                          ? ::GetAncestor(desktop_target_.def_view, GA_ROOT)
-                                          : nullptr;
-                if (!desktop_anchor)
-                    desktop_anchor = desktop_target_.progman;
-                want_visible = !is_point_covered_above_desktop(
-                    pt, desktop_anchor, desktop_target_.progman, hwnd_, input_hwnd_, control_hwnd_);
-            }
+                want_visible = !input_shield_.is_point_covered(pt);
         }
     }
 
-    if (!want_visible)
-    {
-        if (input_shield_visible_)
-        {
-            ::ShowWindow(input_hwnd_, SW_HIDE);
-            input_shield_visible_ = false;
-        }
+    input_shield_.update_target(want_visible, pt, desktop_anchor, desktop_target_.progman);
+}
+
+void Host::Impl::drain_shield_events()
+{
+    if (options_.mode != HostMode::wallpaper || !wallpaper_ || host_unavailable_)
         return;
-    }
+    input_shield_.drain_events(drained_shield_events_);
+    if (drained_shield_events_.empty())
+        return;
 
-    constexpr int kShieldSize = 96;
-    constexpr int kShieldHalf = kShieldSize / 2;
-    constexpr int kShieldMargin = 16;
-
-    if (!input_shield_visible_)
+    for (const InputShieldEvent& ev : drained_shield_events_)
     {
-        // 仅在由隐藏转为显现瞬间设置一次 Z 序；Windows 11 中桌面层上方常驻 UWP/XAML 沉浸式频段窗口，
-        // 禁止在每次鼠标移动时检查 GW_HWNDNEXT == Progman，否则跨 Z-Band 恒不相等会导致每帧重复触发
-        // SetWindowPos(..., SWP_SHOWWINDOW) + UpdateWindow 引发 DWM 合成锁抖动。
-        const int sx = static_cast<int>(pt.x) - kShieldHalf;
-        const int sy = static_cast<int>(pt.y) - kShieldHalf;
-        HWND desktop_anchor =
-            desktop_target_.def_view ? ::GetAncestor(desktop_target_.def_view, GA_ROOT) : nullptr;
-        if (!desktop_anchor)
-            desktop_anchor = desktop_target_.progman;
-        HWND prev = desktop_anchor ? ::GetWindow(desktop_anchor, GW_HWNDPREV) : nullptr;
-        while (prev && prev == input_hwnd_)
-            prev = ::GetWindow(prev, GW_HWNDPREV);
-        (void)::SetWindowPos(input_hwnd_, prev ? prev : HWND_TOP, sx, sy, kShieldSize, kShieldSize,
-                             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING);
-        input_shield_visible_ = true;
-        shield_x_ = sx;
-        shield_y_ = sy;
-    }
-    else if (pt.x < shield_x_ + kShieldMargin ||
-             pt.x >= shield_x_ + kShieldSize - kShieldMargin ||
-             pt.y < shield_y_ + kShieldMargin ||
-             pt.y >= shield_y_ + kShieldSize - kShieldMargin)
-    {
-        const int sx = static_cast<int>(pt.x) - kShieldHalf;
-        const int sy = static_cast<int>(pt.y) - kShieldHalf;
-        (void)::SetWindowPos(input_hwnd_, nullptr, sx, sy, kShieldSize, kShieldSize,
-                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOSENDCHANGING |
-                                 SWP_NOREDRAW);
-        shield_x_ = sx;
-        shield_y_ = sy;
+        switch (ev.kind)
+        {
+            case InputShieldEvent::Kind::ButtonDown:
+                last_polled_cursor_ = ev.screen_pt;
+                forward_gaze_position(ev.screen_pt);
+                interactive_button_held_ = true;
+                (void)nekomote_wallpaper_mouse_button(wallpaper_, 0, NEKOMOTE_MOUSE_PRESS,
+                                                      ev.timestamp_ms);
+                break;
+            case InputShieldEvent::Kind::ButtonUp:
+                last_polled_cursor_ = ev.screen_pt;
+                forward_gaze_position(ev.screen_pt);
+                if (interactive_button_held_)
+                {
+                    interactive_button_held_ = false;
+                    (void)nekomote_wallpaper_mouse_button(wallpaper_, 0, NEKOMOTE_MOUSE_RELEASE,
+                                                          ev.timestamp_ms);
+                }
+                update_input_shield(ev.screen_pt);
+                break;
+            case InputShieldEvent::Kind::Wheel:
+                handle_interactive_wheel(ev.wheel_delta);
+                break;
+        }
     }
 }
 
@@ -2537,11 +3087,7 @@ void Host::Impl::update_output_topology()
             interactive_button_held_ = false;
             if (wallpaper_)
                 (void)nekomote_wallpaper_pointer_leave(wallpaper_);
-            if (input_hwnd_)
-            {
-                ::ShowWindow(input_hwnd_, SW_HIDE);
-                input_shield_visible_ = false;
-            }
+            input_shield_.hide();
             if (hwnd_)
                 ::ShowWindow(hwnd_, SW_HIDE);
             refresh_availability();
@@ -2567,11 +3113,7 @@ void Host::Impl::update_output_topology()
             (void)::SetWindowPos(hwnd_, desktop_target_.insert_after, static_cast<int>(pt.x),
                                  static_cast<int>(pt.y), width_, height_,
                                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            if (input_hwnd_ && input_shield_visible_)
-            {
-                ::ShowWindow(input_hwnd_, SW_HIDE);
-                input_shield_visible_ = false;
-            }
+            input_shield_.hide();
         }
         else if (options_.frames == 0 && options_.capture.empty())
         {
@@ -2625,11 +3167,10 @@ void Host::Impl::refresh_availability()
             output_occluded_ = !session_unavailable_ && output_present_ && is_output_occluded();
             if (output_occluded_ != was_occluded)
             {
-                if (output_occluded_ && input_hwnd_ && input_shield_visible_)
-                {
-                    ::ShowWindow(input_hwnd_, SW_HIDE);
-                    input_shield_visible_ = false;
-                }
+                if (output_occluded_)
+                    input_shield_.hide();
+                else
+                    input_shield_.request_cover_rescan();
                 std::fputs(output_occluded_
                                ? "[win32] wallpaper occluded by fullscreen/maximized app; pausing render\n"
                                : "[win32] desktop visible again; resuming render immediately\n",
@@ -2901,12 +3442,6 @@ void Host::Impl::run()
 
     active_instance_ = this;
     apply_runtime_qos(false);
-    create_control_window();
-    create_window();
-    initialize_wallpaper();
-    install_occlusion_hooks();
-    setup_tray_icon();
-
     if (options_.frames == 0)
     {
         frame_timer_ = ::CreateWaitableTimerExW(
@@ -2914,6 +3449,11 @@ void Host::Impl::run()
         if (!frame_timer_)
             frame_timer_ = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
     }
+    create_control_window();
+    create_window();
+    initialize_wallpaper();
+    install_occlusion_hooks();
+    setup_tray_icon();
 
     if (options_.pause_on_session_events && options_.frames == 0)
         session_monitor_ = std::make_unique<nekomote::host_session::Monitor>();
@@ -2946,22 +3486,23 @@ void Host::Impl::run()
             update_output_topology();
         refresh_availability();
 
-        if (!host_unavailable_ && idle_wait_ && !interactive_button_held_)
+        if (!host_unavailable_ && idle_wait_ && !interactive_button_held_ &&
+            !input_shield_.is_button_held())
         {
             const auto poll_now = Clock::now();
             if (poll_now >= next_idle_pointer_poll_)
             {
                 next_idle_pointer_poll_ = poll_now + std::chrono::milliseconds(40);
+                drain_shield_events();
                 flush_coalesced_pointer();
             }
         }
 
         tick_frame_if_due();
+        input_shield_.set_render_idle(idle_wait_);
         if (!closed_ && options_.frames == 0)
             poll_ui_hardware_requests();
 
-        // 排除高频 QS_MOUSEMOVE 提前唤醒帧等待：点击/滚轮 (QS_MOUSEBUTTON)、键盘与投递消息依然零延迟唤醒，
-        // 而鼠标划过 96x96 拦截块时的千赫兹 WM_MOUSEMOVE 则安静排入队列直至下一帧定时器到期时一次性排空。
         constexpr DWORD kFrameWaitWakeMask = QS_ALLINPUT & ~static_cast<DWORD>(QS_MOUSEMOVE);
         if (closed_ || HIWORD(::GetQueueStatus(kFrameWaitWakeMask)) != 0)
             continue;
@@ -3007,11 +3548,10 @@ void Host::Impl::run()
             }
             else if (remaining_ns > 0)
             {
-                // 最后 <= 0.5ms 使用轻量 PAUSE 指令精确卡点对齐目标帧时刻，彻底消除内核调度唤醒尾差。
+                // 最后 <= 0.5ms 使用轻量 PAUSE 指令无中断卡点对齐目标帧时刻，杜绝系统队列查询引起的唤醒抖动。
                 while (Clock::now() < target_wake)
                 {
-                    if (HIWORD(::GetQueueStatus(kFrameWaitWakeMask)) != 0 ||
-                        g_stop_requested.load(std::memory_order_relaxed))
+                    if (g_stop_requested.load(std::memory_order_relaxed))
                         break;
                     YieldProcessor();
                 }
@@ -3042,13 +3582,17 @@ void Host::Impl::tick_frame_if_due()
 {
     if (!wallpaper_)
         return;
-    if (idle_wait_ &&
-        (nekomote_wallpaper_needs_render(wallpaper_) || !nekomote_wallpaper_paused(wallpaper_)))
-        next_frame_ = Clock::now();
+    if (idle_wait_)
+    {
+        drain_shield_events();
+        if (nekomote_wallpaper_needs_render(wallpaper_) || !nekomote_wallpaper_paused(wallpaper_))
+            next_frame_ = Clock::now();
+    }
 
     if (!host_unavailable_ && width_ > 0 && height_ > 0 && Clock::now() >= next_frame_)
     {
-        if (interactive_button_held_)
+        drain_shield_events();
+        if (options_.mode == HostMode::mascot && interactive_button_held_)
         {
             if (drag_pointer_dirty_)
             {
