@@ -1250,19 +1250,20 @@ int align_up_step(int val, int step) noexcept
     return d == val ? val : (d + step);
 }
 
-render_vk::ScreenRect compute_visible_char_bounds(const RenderFrame& frame, int w, int h, float cx,
-                                                  float cy, float char_alpha, bool mirror) noexcept
+render_vk::ScreenRect compute_visible_char_bounds_unclamped(const RenderFrame& frame, float cx,
+                                                            float cy, float char_alpha,
+                                                            bool mirror) noexcept
 {
-    if (w <= 0 || h <= 0 || char_alpha <= 1e-4f || frame.vertices.empty() || frame.indices.empty())
+    if (char_alpha <= 1e-4f || frame.vertices.empty() || frame.indices.empty())
         return {};
     const auto* verts = frame.vertices.data();
     const std::size_t nv = frame.vertices.size();
     const auto* idx = frame.indices.data();
     const std::size_t ni = frame.indices.size();
-    float min_x = static_cast<float>(w);
-    float min_y = static_cast<float>(h);
-    float max_x = 0.0f;
-    float max_y = 0.0f;
+    float min_x = std::numeric_limits<float>::infinity();
+    float min_y = std::numeric_limits<float>::infinity();
+    float max_x = -std::numeric_limits<float>::infinity();
+    float max_y = -std::numeric_limits<float>::infinity();
     bool any = false;
     const auto inc = [&](const RenderVertex& v) noexcept
     {
@@ -1296,12 +1297,25 @@ render_vk::ScreenRect compute_visible_char_bounds(const RenderFrame& frame, int 
             inc(v2);
         }
     }
-    if (!any)
+    if (!any || !std::isfinite(min_x) || !std::isfinite(min_y) || !std::isfinite(max_x) ||
+        !std::isfinite(max_y))
         return {};
-    const int l = std::clamp(static_cast<int>(std::floor(min_x)) - 4, 0, w);
-    const int t = std::clamp(static_cast<int>(std::floor(min_y)) - 4, 0, h);
-    const int r = std::clamp(static_cast<int>(std::ceil(max_x)) + 4, 0, w);
-    const int b = std::clamp(static_cast<int>(std::ceil(max_y)) + 4, 0, h);
+    return {static_cast<int>(std::floor(min_x)) - 4, static_cast<int>(std::floor(min_y)) - 4,
+            static_cast<int>(std::ceil(max_x)) + 4, static_cast<int>(std::ceil(max_y)) + 4};
+}
+
+render_vk::ScreenRect compute_visible_char_bounds(const RenderFrame& frame, int w, int h, float cx,
+                                                  float cy, float char_alpha, bool mirror) noexcept
+{
+    if (w <= 0 || h <= 0)
+        return {};
+    const auto raw = compute_visible_char_bounds_unclamped(frame, cx, cy, char_alpha, mirror);
+    if (raw.empty())
+        return {};
+    const int l = std::clamp(raw.left, 0, w);
+    const int t = std::clamp(raw.top, 0, h);
+    const int r = std::clamp(raw.right, 0, w);
+    const int b = std::clamp(raw.bottom, 0, h);
     if (r <= l || b <= t)
         return {};
     return {l, t, r, b};
@@ -1426,12 +1440,11 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
         layered_vk_.last_h = h;
     }
 
-    // 2. 评估 UI 控件与 FPS 浮层增量脏区（未交互且 FPS 数值未跳变时 0 GPU 开销）。
-    layered_vk_.prepared_ui_commit_pending = false;
-    render_vk::ScreenRect ui_dirty{};
-    render_vk::ScreenRect ui_live{};
-    bool ui_vis = false;
-    bool is_ui_dirty = false;
+    // 2. 评估 3 个独立紧贴 UI 控件层（0=FPS浮层, 1=浮动开关图标, 2=侧边控制面板）：
+    //    平移不变比对使拖动侧边栏/图标期间 0 Vulkan 重绘、0 PCIe 上传，且彻底避免大面积透明层覆盖角色。
+    std::array<render_vk::UiRenderer::LayeredSlotPlan, render_vk::UiRenderer::kLayeredSlotCount>
+        ui_slots_plan{};
+    bool any_ui_dirty = false;
     if (assets_scanned_)
     {
         if (!panel_.ui_ready)
@@ -1505,13 +1518,22 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
                               ui::has_pending_animation(panel_.icon, panel_.sidebar) ||
                               controller_.current_instance()->frame().revision != revision;
 
-        is_ui_dirty =
-            vk_ui_renderer_.check_layered_dirty(force_refresh, ui_dirty, ui_live, ui_vis);
+        vk_ui_renderer_.check_layered_slots(force_refresh, ui_slots_plan);
+        for (std::size_t k = 0; k < render_vk::UiRenderer::kLayeredSlotCount; ++k)
+        {
+            out_plan->ui_layers[k].visible = ui_slots_plan[k].visible ? 1 : 0;
+            out_plan->ui_layers[k].content_dirty = ui_slots_plan[k].content_dirty ? 1 : 0;
+            out_plan->ui_layers[k].offset_dirty = ui_slots_plan[k].offset_dirty ? 1 : 0;
+            out_plan->ui_layers[k].screen_rect = to_abi_rect(ui_slots_plan[k].screen_rect);
+            if (ui_slots_plan[k].content_dirty || ui_slots_plan[k].offset_dirty)
+                any_ui_dirty = true;
+        }
     }
 
-    // 3. 双档无闪烁原子交换链（稳态整数对齐紧凑 IGNORE 底图内联 <-> 拖拽期全画布零位移 0,0 锁定）：
-    //    - 稳态下使用紧凑整数对齐交换链 + 不透明底图内联，已绑定交换链终生不调用 SetOffsetX/Y，DWM 核显占用压至 ~10.6% 且独显保持 P8 低功耗；
-    //    - 拖拽角色期间通过先 Present(0,0) 后原子 Commit(SetOffset+SetContent) 无缝切换至全屏 (0,0) 画布，全程零位移、零背景扭曲、零角色抽动。
+    // 3. 双档无闪烁原子交换链（稳态紧凑不透明底图内联 <-> 拖拽期锚定紧凑透明整数偏移）：
+    //    - 稳态档 (Gear 1)：紧凑 64px 整数对齐 IGNORE 底图内联交换链，终生不调用 SetOffsetX/Y，开启 DWM 前向遮挡剔除；
+    //    - 拖拽档 (Gear 2)：锚定紧凑透明 PREMULTIPLIED 交换链（保持 ~4MB 紧凑尺寸，无需升级至全屏 16MB），
+    //      纯拖拽平移零重绘、零背景扭曲、零角色抽动、纯整数 SetOffsetX/Y 免除核显双线性滤波。
     const RenderFrame current_frame =
         in_crossfade ? controller_.current_instance()->frame()
                      : interpolate_character_frame(controller_.current_instance(),
@@ -1546,17 +1568,9 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
 
     const bool char_visible = !char_bounds.empty();
     out_plan->char_visible = char_visible ? 1 : 0;
-    out_plan->ui_visible = ui_vis ? 1 : 0;
-    out_plan->ui_dirty = is_ui_dirty ? 1 : 0;
-    out_plan->ui_interacting =
-        (panel_.icon.dragging || panel_.sidebar.dragging ||
-         ui::has_pending_animation(panel_.icon, panel_.sidebar))
-            ? 1
-            : 0;
-    out_plan->ui_dirty_rect = to_abi_rect(ui_dirty);
-    out_plan->ui_live_bounds = to_abi_rect(ui_live);
 
     bool char_dirty = false;
+    bool char_offset_dirty = false;
     bool used_triangle_diff = false;
 
     if (!char_visible)
@@ -1568,23 +1582,99 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
             layered_vk_.last_char_valid = false;
             layered_vk_.char_surf = {};
             layered_vk_.prev_screen_char_bounds = {};
+            layered_vk_.was_drag_arena = false;
+            layered_vk_.has_char_vis_pos = false;
         }
     }
     else
     {
         const auto now_tp = std::chrono::steady_clock::now();
-        if (controller_.is_dragging())
+        if (!in_crossfade && controller_.is_dragging())
             layered_vk_.drag_arena_until = now_tp + std::chrono::milliseconds(350);
         const bool drag_arena_active =
-            (layered_vk_.drag_arena_until.time_since_epoch().count() != 0 &&
-             now_tp < layered_vk_.drag_arena_until);
+            !in_crossfade && (layered_vk_.drag_arena_until.time_since_epoch().count() != 0 &&
+                              now_tp < layered_vk_.drag_arena_until);
 
         const render_vk::ScreenRect prev_surf = layered_vk_.char_surf;
+        const bool prev_drag_mode = layered_vk_.was_drag_arena;
+        const Vec2 cur_origin = controller_.origin();
+        const float cur_scale = controller_.scale();
+
+        bool gear_or_surf_changed = false;
+        int vis_x = 0;
+        int vis_y = 0;
+        float shift_x = 0.0f;
+        float shift_y = 0.0f;
+        float raw_dx = 0.0f;
+        float raw_dy = 0.0f;
+        render_vk::ScreenRect local_full{};
+
         if (drag_arena_active)
         {
-            layered_vk_.char_surf = {0, 0, w, h};
-            layered_vk_.was_drag_arena = true;
-            layered_vk_.shrink_hold_frames = 0;
+            bool need_reanchor = !layered_vk_.was_drag_arena ||
+                                 std::abs(cur_scale - layered_vk_.drag_anchor_scale) > 1e-4f ||
+                                 layered_vk_.drag_surf_w <= 0 || layered_vk_.drag_surf_h <= 0;
+            const render_vk::ScreenRect raw_unclamped =
+                compute_visible_char_bounds_unclamped(current_frame, cx, cy, char_alpha, mirror);
+            if (!need_reanchor)
+            {
+                const float dx_f = cur_origin.x - layered_vk_.drag_anchor_origin.x;
+                const float dy_f = cur_origin.y - layered_vk_.drag_anchor_origin.y;
+                const float sx0 = static_cast<float>(raw_unclamped.left) -
+                                  (static_cast<float>(layered_vk_.drag_base_left) + dx_f);
+                const float sy0 = static_cast<float>(raw_unclamped.top) -
+                                  (static_cast<float>(layered_vk_.drag_base_top) + dy_f);
+                const float sx1 = static_cast<float>(raw_unclamped.right) -
+                                  (static_cast<float>(layered_vk_.drag_base_left) + dx_f);
+                const float sy1 = static_cast<float>(raw_unclamped.bottom) -
+                                  (static_cast<float>(layered_vk_.drag_base_top) + dy_f);
+                if (sx0 < 2.0f || sy0 < 2.0f ||
+                    sx1 > static_cast<float>(layered_vk_.drag_surf_w - 2) ||
+                    sy1 > static_cast<float>(layered_vk_.drag_surf_h - 2))
+                {
+                    need_reanchor = true;
+                }
+            }
+
+            if (need_reanchor)
+            {
+                const render_vk::ScreenRect base_rc =
+                    raw_unclamped.empty() ? char_bounds : raw_unclamped;
+                const int cw = std::clamp(align_up_step(base_rc.width() + 128, 64), 64, w);
+                const int ch = std::clamp(align_up_step(base_rc.height() + 128, 64), 64, h);
+                layered_vk_.drag_anchor_origin = cur_origin;
+                layered_vk_.drag_anchor_scale = cur_scale;
+                layered_vk_.drag_base_left = (base_rc.left + base_rc.right - cw) / 2;
+                layered_vk_.drag_base_top = (base_rc.top + base_rc.bottom - ch) / 2;
+                layered_vk_.drag_surf_w = cw;
+                layered_vk_.drag_surf_h = ch;
+                layered_vk_.char_surf = {0, 0, cw, ch};
+                layered_vk_.was_drag_arena = true;
+                layered_vk_.shrink_hold_frames = 0;
+                gear_or_surf_changed = true;
+            }
+
+            const float dx_f = cur_origin.x - layered_vk_.drag_anchor_origin.x;
+            const float dy_f = cur_origin.y - layered_vk_.drag_anchor_origin.y;
+            vis_x = layered_vk_.drag_base_left + static_cast<int>(std::lround(dx_f));
+            vis_y = layered_vk_.drag_base_top + static_cast<int>(std::lround(dy_f));
+            shift_x = static_cast<float>(layered_vk_.drag_base_left) + dx_f;
+            shift_y = static_cast<float>(layered_vk_.drag_base_top) + dy_f;
+            raw_dx = mirror ? -dx_f : dx_f;
+            raw_dy = dy_f;
+
+            const render_vk::ScreenRect base_rc =
+                raw_unclamped.empty() ? char_bounds : raw_unclamped;
+            local_full = {
+                std::clamp(static_cast<int>(std::floor(static_cast<float>(base_rc.left) - shift_x)),
+                           0, layered_vk_.drag_surf_w),
+                std::clamp(static_cast<int>(std::floor(static_cast<float>(base_rc.top) - shift_y)),
+                           0, layered_vk_.drag_surf_h),
+                std::clamp(static_cast<int>(std::ceil(static_cast<float>(base_rc.right) - shift_x)),
+                           0, layered_vk_.drag_surf_w),
+                std::clamp(
+                    static_cast<int>(std::ceil(static_cast<float>(base_rc.bottom) - shift_y)), 0,
+                    layered_vk_.drag_surf_h)};
         }
         else
         {
@@ -1631,47 +1721,74 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
                     layered_vk_.shrink_hold_frames = 0;
                 }
             }
+
+            const auto& surf_g1 = layered_vk_.char_surf;
+            gear_or_surf_changed =
+                prev_drag_mode || (surf_g1.left != prev_surf.left || surf_g1.top != prev_surf.top ||
+                                   surf_g1.right != prev_surf.right ||
+                                   surf_g1.bottom != prev_surf.bottom);
+            vis_x = surf_g1.left;
+            vis_y = surf_g1.top;
+            local_full = {std::clamp(char_bounds.left - surf_g1.left, 0, surf_g1.width()),
+                          std::clamp(char_bounds.top - surf_g1.top, 0, surf_g1.height()),
+                          std::clamp(char_bounds.right - surf_g1.left, 0, surf_g1.width()),
+                          std::clamp(char_bounds.bottom - surf_g1.top, 0, surf_g1.height())};
         }
 
         const render_vk::ScreenRect surf = layered_vk_.char_surf;
         const int surf_w = std::max(1, surf.right - surf.left);
         const int surf_h = std::max(1, surf.bottom - surf.top);
-        const bool surf_changed =
-            (surf.left != prev_surf.left || surf.top != prev_surf.top ||
-             surf.right != prev_surf.right || surf.bottom != prev_surf.bottom);
-        const bool bg_forced_char_refresh = (!transparent_background_ && bg_dirty);
+        const bool surf_changed = gear_or_surf_changed;
+        const bool bg_forced_char_refresh =
+            (!drag_arena_active && !transparent_background_ && bg_dirty);
+
+        layered_vk_.prepared_drag_mode = drag_arena_active;
+        layered_vk_.prepared_shift_x = shift_x;
+        layered_vk_.prepared_shift_y = shift_y;
+        layered_vk_.prepared_raw_dx = raw_dx;
+        layered_vk_.prepared_raw_dy = raw_dy;
+
+        out_plan->char_drag_mode = drag_arena_active ? 1 : 0;
+        out_plan->char_visual_x = vis_x;
+        out_plan->char_visual_y = vis_y;
+        char_offset_dirty =
+            force_refresh || surf_changed || !layered_vk_.has_char_vis_pos ||
+            vis_x != layered_vk_.last_char_vis_x || vis_y != layered_vk_.last_char_vis_y;
+        out_plan->char_offset_dirty = char_offset_dirty ? 1 : 0;
+        layered_vk_.last_char_vis_x = vis_x;
+        layered_vk_.last_char_vis_y = vis_y;
+        layered_vk_.has_char_vis_pos = true;
 
         out_plan->char_surface_rect = to_abi_rect(surf);
+        const render_vk::ScreenRect cur_draw_bounds = drag_arena_active ? local_full : char_bounds;
         const render_vk::ScreenRect backdrop_rc =
             (surf_changed || bg_forced_char_refresh || layered_vk_.prev_screen_char_bounds.empty())
                 ? surf
                 : intersect_screen_rect(
-                      surf, union_screen_rect(layered_vk_.prev_screen_char_bounds, char_bounds));
+                      surf, union_screen_rect(layered_vk_.prev_screen_char_bounds, cur_draw_bounds));
         out_plan->char_backdrop_rect =
             to_abi_rect(backdrop_rc.empty() ? surf : backdrop_rc);
 
-        const render_vk::ScreenRect local_full{
-            std::clamp(char_bounds.left - surf.left, 0, surf_w),
-            std::clamp(char_bounds.top - surf.top, 0, surf_h),
-            std::clamp(char_bounds.right - surf.left, 0, surf_w),
-            std::clamp(char_bounds.bottom - surf.top, 0, surf_h)};
-
-        const bool recent_input =
-            primary_button_down_ || panel_.icon.dragging || panel_.sidebar.dragging ||
-            panel_.volume_dragging ||
+        // 仅当真正与角色本身交互（触摸反应/语音口型/角色点击拖拽/短时指针交互）时收紧亚像素阈值；
+        // 侧边栏常驻打开或拖拽侧边栏绝不拉高角色层重绘频率。
+        const bool recent_char_input =
+            primary_button_down_ ||
             (last_interaction_time_.time_since_epoch().count() != 0 &&
-             (now_tp - last_interaction_time_) < std::chrono::milliseconds(550));
+             (now_tp - last_interaction_time_) < std::chrono::milliseconds(250));
         const auto* cur_inst = controller_.current_instance();
         const bool active_reaction =
             cur_inst && (cur_inst->reaction_phase() != application::ReactionPhase::Idle);
         const bool active_speech = (audio_device_ && audio_device_->snapshot().rms > 0.005f);
-        const bool active_ui_anim =
-            panel_.sidebar.open || ui::has_pending_animation(panel_.icon, panel_.sidebar);
-        const bool high_precision =
-            deterministic_seed_set_ || recent_input || active_reaction || active_speech ||
-            active_ui_anim || in_crossfade;
-        const float pos_eps = high_precision ? 0.04f : 0.50f;
-        const float col_eps = high_precision ? 0.002f : 0.006f;
+        const float pos_eps =
+            deterministic_seed_set_
+                ? 0.04f
+                : ((recent_char_input || active_reaction || active_speech || in_crossfade) ? 0.20f
+                                                                                           : 0.50f);
+        const float col_eps =
+            (deterministic_seed_set_ || recent_char_input || active_reaction || active_speech ||
+             in_crossfade)
+                ? 0.002f
+                : 0.006f;
 
         const bool can_diff_triangles =
             !force_refresh && !surf_changed && !bg_forced_char_refresh && !in_crossfade &&
@@ -1698,8 +1815,10 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
             constexpr float kIncludeColEps = 0.002f;
             for (std::size_t i = 0; i < nv; ++i)
             {
-                const float dx = std::abs(cv[i].x - pv[i].x);
-                const float dy = std::abs(cv[i].y - pv[i].y);
+                const float cv_x = drag_arena_active ? (cv[i].x - raw_dx) : cv[i].x;
+                const float cv_y = drag_arena_active ? (cv[i].y - raw_dy) : cv[i].y;
+                const float dx = std::abs(cv_x - pv[i].x);
+                const float dy = std::abs(cv_y - pv[i].y);
                 const bool uv_changed =
                     (std::abs(cv[i].u - pv[i].u) > 1e-5f || std::abs(cv[i].v - pv[i].v) > 1e-5f);
                 const float dc = std::max({std::abs(cv[i].color[0] - pv[i].color[0]),
@@ -1802,22 +1921,31 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
                         float t_min_y = static_cast<float>(surf_h);
                         float t_max_x = 0.0f;
                         float t_max_y = 0.0f;
-                        const auto acc = [&](const RenderVertex& v) noexcept
+                        const auto acc = [&](const RenderVertex& v, bool is_curr) noexcept
                         {
                             const float sx =
-                                (mirror ? (cx - v.x) : (cx + v.x)) - static_cast<float>(surf.left);
-                            const float sy = (cy + v.y) - static_cast<float>(surf.top);
+                                (mirror ? (cx - v.x) : (cx + v.x)) -
+                                (drag_arena_active
+                                     ? (is_curr ? shift_x
+                                                : static_cast<float>(layered_vk_.drag_base_left))
+                                     : static_cast<float>(surf.left));
+                            const float sy =
+                                (cy + v.y) -
+                                (drag_arena_active
+                                     ? (is_curr ? shift_y
+                                                : static_cast<float>(layered_vk_.drag_base_top))
+                                     : static_cast<float>(surf.top));
                             t_min_x = std::min(t_min_x, sx);
                             t_max_x = std::max(t_max_x, sx);
                             t_min_y = std::min(t_min_y, sy);
                             t_max_y = std::max(t_max_y, sy);
                         };
-                        acc(pv[i0]);
-                        acc(pv[i1]);
-                        acc(pv[i2]);
-                        acc(cv[i0]);
-                        acc(cv[i1]);
-                        acc(cv[i2]);
+                        acc(pv[i0], false);
+                        acc(pv[i1], false);
+                        acc(pv[i2], false);
+                        acc(cv[i0], true);
+                        acc(cv[i1], true);
+                        acc(cv[i2], true);
 
                         const int tl =
                             std::clamp(static_cast<int>(std::floor(t_min_x)) - 4, 0, surf_w);
@@ -1990,15 +2118,7 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
     layered_vk_.prepared_used_triangle_diff = used_triangle_diff;
     presentation_dirty_ = false;
 
-    if (is_ui_dirty)
-    {
-        if (ui_vis)
-            layered_vk_.prepared_ui_commit_pending = true;
-        else
-            vk_ui_renderer_.commit_layered_cache();
-    }
-
-    out_plan->frame_dirty = (bg_dirty || char_dirty || is_ui_dirty) ? 1 : 0;
+    out_plan->frame_dirty = (bg_dirty || char_dirty || char_offset_dirty || any_ui_dirty) ? 1 : 0;
     return NEKOMOTE_OK;
 }
 
@@ -2068,6 +2188,13 @@ nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
                                                                                      : fade_alpha);
     const bool mirror = controller_.mirror();
 
+    const bool drag_mode = layered_vk_.prepared_drag_mode && !in_crossfade;
+    const float view_ox =
+        drag_mode ? (mirror ? (cx + layered_vk_.prepared_shift_x)
+                            : (cx - layered_vk_.prepared_shift_x))
+                  : cx;
+    const float view_oy = drag_mode ? (cy - layered_vk_.prepared_shift_y) : cy;
+
     if (in_crossfade)
     {
         vk_previous_renderer_->render(
@@ -2080,18 +2207,45 @@ nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
     }
     else
     {
-        vk_renderer_->render(target, {cx, cy, 1.0f, zero_clear, char_alpha, mirror},
+        vk_renderer_->render(target, {view_ox, view_oy, 1.0f, zero_clear, char_alpha, mirror},
                              render_vk::TargetContents::Preserve);
     }
 
-    render_vk::ScreenRect char_bounds = compute_visible_char_bounds(
+    const RenderFrame bounds_frame =
         in_crossfade ? controller_.current_instance()->frame()
                      : (!layered_vk_.prepared_char_verts.empty()
                             ? RenderFrame{layered_vk_.prepared_char_verts,
                                           controller_.current_instance()->frame().indices,
                                           controller_.current_instance()->frame().commands}
-                            : controller_.current_instance()->frame()),
-        w, h, cx, cy, char_alpha, mirror);
+                            : controller_.current_instance()->frame());
+    render_vk::ScreenRect char_bounds{};
+    if (drag_mode)
+    {
+        const auto raw_b =
+            compute_visible_char_bounds_unclamped(bounds_frame, cx, cy, char_alpha, mirror);
+        const int cw = std::max(1, layered_vk_.drag_surf_w);
+        const int ch = std::max(1, layered_vk_.drag_surf_h);
+        if (!raw_b.empty())
+        {
+            char_bounds = {
+                std::clamp(static_cast<int>(std::floor(static_cast<float>(raw_b.left) -
+                                                       layered_vk_.prepared_shift_x)),
+                           0, cw),
+                std::clamp(static_cast<int>(std::floor(static_cast<float>(raw_b.top) -
+                                                       layered_vk_.prepared_shift_y)),
+                           0, ch),
+                std::clamp(static_cast<int>(std::ceil(static_cast<float>(raw_b.right) -
+                                                      layered_vk_.prepared_shift_x)),
+                           0, cw),
+                std::clamp(static_cast<int>(std::ceil(static_cast<float>(raw_b.bottom) -
+                                                      layered_vk_.prepared_shift_y)),
+                           0, ch)};
+        }
+    }
+    else
+    {
+        char_bounds = compute_visible_char_bounds(bounds_frame, w, h, cx, cy, char_alpha, mirror);
+    }
     if (in_crossfade)
     {
         char_bounds = union_screen_rect(
@@ -2113,6 +2267,15 @@ nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
         const auto verts = !layered_vk_.prepared_char_verts.empty()
                                ? layered_vk_.prepared_char_verts
                                : raw.vertices;
+        const auto to_stored = [&](const RenderVertex& v) noexcept -> RenderVertex
+        {
+            if (!drag_mode)
+                return v;
+            RenderVertex out = v;
+            out.x -= layered_vk_.prepared_raw_dx;
+            out.y -= layered_vk_.prepared_raw_dy;
+            return out;
+        };
         if (layered_vk_.prepared_used_triangle_diff &&
             layered_vk_.last_presented_vertices.size() == verts.size() &&
             layered_vk_.moved_flags_scratch.size() == verts.size())
@@ -2120,12 +2283,14 @@ nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
             for (std::size_t vi = 0; vi < verts.size(); ++vi)
             {
                 if (layered_vk_.moved_flags_scratch[vi] != 0U)
-                    layered_vk_.last_presented_vertices[vi] = verts[vi];
+                    layered_vk_.last_presented_vertices[vi] = to_stored(verts[vi]);
             }
         }
         else
         {
-            layered_vk_.last_presented_vertices.assign(verts.begin(), verts.end());
+            layered_vk_.last_presented_vertices.resize(verts.size());
+            for (std::size_t vi = 0; vi < verts.size(); ++vi)
+                layered_vk_.last_presented_vertices[vi] = to_stored(verts[vi]);
         }
         layered_vk_.last_commands.assign(raw.commands.begin(), raw.commands.end());
         layered_vk_.last_mask_commands.assign(raw.mask_commands.begin(), raw.mask_commands.end());
@@ -2140,23 +2305,19 @@ nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
     return NEKOMOTE_OK;
 }
 
-nekomote_error WallpaperInstance::record_vk_ui(render_vk::Target target,
-                                               nekomote_vk_rect dirty_rect)
+nekomote_error WallpaperInstance::record_vk_ui_layer(render_vk::Target target, int32_t layer_index,
+                                                     nekomote_vk_rect layer_rect)
 {
     if (backend_ != WallpaperBackend::Vulkan || !target.commands || !target.image_view ||
-        target.width != output_width_ || target.height != output_height_)
+        target.width != output_width_ || target.height != output_height_ || layer_index < 0 ||
+        layer_index >= static_cast<int32_t>(render_vk::UiRenderer::kLayeredSlotCount))
     {
         set_error(NEKOMOTE_ERROR_INVALID_INPUT, "invalid layered Vulkan UI target");
         return NEKOMOTE_ERROR_INVALID_INPUT;
     }
-    const render_vk::ScreenRect sr{dirty_rect.left, dirty_rect.top, dirty_rect.right,
-                                   dirty_rect.bottom};
-    vk_ui_renderer_.record_deferred_region(target, sr);
-    if (layered_vk_.prepared_ui_commit_pending)
-    {
-        vk_ui_renderer_.commit_layered_cache();
-        layered_vk_.prepared_ui_commit_pending = false;
-    }
+    const render_vk::ScreenRect sr{layer_rect.left, layer_rect.top, layer_rect.right,
+                                   layer_rect.bottom};
+    vk_ui_renderer_.record_deferred_layer(target, static_cast<std::size_t>(layer_index), sr);
     return NEKOMOTE_OK;
 }
 #endif
@@ -2192,9 +2353,21 @@ void WallpaperInstance::draw_ui(float dt)
     if (!panel_.sidebar.open)
         panel_.volume_dragging = false;
     ui_context_.begin_frame();
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (backend_ == WallpaperBackend::Vulkan)
+        vk_ui_renderer_.mark_layer(0);
+#endif
     fps_overlay_.render(*painter(), controller_.config());
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (backend_ == WallpaperBackend::Vulkan)
+        vk_ui_renderer_.mark_layer(1);
+#endif
     if (ui_context_.toggle_icon(panel_.icon, panel_.icon_texture))
         panel_.sidebar.open = !panel_.sidebar.open;
+#if defined(NEKOMOTE_HAS_VULKAN)
+    if (backend_ == WallpaperBackend::Vulkan)
+        vk_ui_renderer_.mark_layer(2);
+#endif
     ui_context_.sidebar(panel_.sidebar, dt);
     const bool mouse_over_icon =
         ui_context_.mouse_in_rect(panel_.icon.x, panel_.icon.y, panel_.icon.size, panel_.icon.size);

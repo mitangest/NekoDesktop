@@ -507,7 +507,16 @@ extern "C"
     enum
     {
         NEKOMOTE_VK_MAX_DIRTY_RECTS = 12,
+        NEKOMOTE_VK_UI_LAYER_COUNT = 3, /* 0=FPS浮层, 1=浮动开关图标, 2=侧边控制面板 */
     };
+
+    typedef struct nekomote_vk_ui_layer_plan
+    {
+        int32_t visible;
+        int32_t content_dirty;
+        int32_t offset_dirty;
+        nekomote_vk_rect screen_rect;
+    } nekomote_vk_ui_layer_plan;
 
     typedef struct nekomote_vk_layer_plan
     {
@@ -517,17 +526,17 @@ extern "C"
 
         int32_t char_dirty;
         int32_t char_visible;
+        int32_t char_drag_mode;
+        int32_t char_offset_dirty;
+        int32_t char_visual_x;
+        int32_t char_visual_y;
         nekomote_vk_rect char_surface_rect;
         nekomote_vk_rect char_backdrop_rect;
         nekomote_vk_rect char_dirty_rect;
         int32_t char_dirty_rect_count;
         nekomote_vk_rect char_dirty_rects[NEKOMOTE_VK_MAX_DIRTY_RECTS];
 
-        int32_t ui_dirty;
-        int32_t ui_visible;
-        int32_t ui_interacting;
-        nekomote_vk_rect ui_dirty_rect;
-        nekomote_vk_rect ui_live_bounds;
+        nekomote_vk_ui_layer_plan ui_layers[NEKOMOTE_VK_UI_LAYER_COUNT];
     } nekomote_vk_layer_plan;
 
     nekomote_error nekomote_wallpaper_prepare_vk_layers(nekomote_wallpaper* wp, float ui_dt,
@@ -537,9 +546,10 @@ extern "C"
                                                    nekomote_vk_target target);
     nekomote_error nekomote_wallpaper_record_vk_char(nekomote_wallpaper* wp,
                                                      nekomote_vk_target target);
-    nekomote_error nekomote_wallpaper_record_vk_ui(nekomote_wallpaper* wp,
-                                                   nekomote_vk_target target,
-                                                   nekomote_vk_rect dirty_rect);
+    nekomote_error nekomote_wallpaper_record_vk_ui_layer(nekomote_wallpaper* wp,
+                                                         nekomote_vk_target target,
+                                                         int32_t layer_index,
+                                                         nekomote_vk_rect layer_rect);
 
     /* Setup */
     /* Optional per-instance panel configuration file. Copies an explicit path

@@ -1363,8 +1363,8 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
         }
     } completion{f.host};
     REQUIRE(wallpaper);
-    constexpr int kW = 512;
-    constexpr int kH = 384;
+    constexpr int kW = 768;
+    constexpr int kH = 512;
     REQUIRE(nekomote_wallpaper_set_no_save(wallpaper.get(), 1) == NEKOMOTE_OK);
     REQUIRE(nekomote_wallpaper_set_seed(wallpaper.get(), 0U) == NEKOMOTE_OK);
     REQUIRE(nekomote_wallpaper_set_output_size(wallpaper.get(), kW, kH) == NEKOMOTE_OK);
@@ -1401,7 +1401,7 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
         }
     };
 
-    // 首帧稳态刷新：校验紧凑整数对齐角色交换链（64px 对齐桶，小于整屏画布）。
+    // 首帧稳态刷新：校验紧凑整数对齐稳态档（Gear 1，char_drag_mode==0，小于整屏画布）。
     f.host.wait_ready();
     REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 180.0) == NEKOMOTE_OK);
     nekomote_vk_layer_plan plan{};
@@ -1411,6 +1411,7 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
     REQUIRE(plan.bg_dirty == 1);
     REQUIRE(plan.char_dirty == 1);
     REQUIRE(plan.char_visible == 1);
+    REQUIRE(plan.char_drag_mode == 0);
     verify_non_overlapping_char_rects(plan);
     const int initial_surf_w = plan.char_surface_rect.right - plan.char_surface_rect.left;
     const int initial_surf_h = plan.char_surface_rect.bottom - plan.char_surface_rect.top;
@@ -1424,17 +1425,22 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
     }
 
     // 模拟 180Hz 匀速连续水平拖拽跨越多个 60Hz 作者帧边界：
-    // 校验触发拖拽阈值后平滑切换至全画布 {0, 0, kW, kH} 档位且拖拽全程交换链矩形 100% 恒定零跳变、
-    // 局部底图恢复区单调向右推进零回弹、Present1 脏瓦片严格两两不重叠。
-    double drag_x = 120.0;
-    const double drag_y = 192.0;
+    // 校验进入锚定紧凑透明拖拽档（Gear 2，char_drag_mode==1）：
+    // 1. 交换链保持紧凑尺寸（小于整屏画布），且锚定于 (0, 0) 全程 100% 恒定零重建；
+    // 2. char_visual_x 按精确整数步进严格单调递增（+5 px/帧），无抽动回弹；
+    // 3. 纯拖拽平移帧触发零重绘路径（char_dirty == 0 && char_offset_dirty == 1）。
+    double drag_x = 180.0;
+    const double drag_y = 256.0;
     std::uint64_t ts_ms = 1000;
     REQUIRE(nekomote_wallpaper_pointer_enter(wallpaper.get(), drag_x, drag_y) == NEKOMOTE_OK);
     REQUIRE(nekomote_wallpaper_mouse_button(wallpaper.get(), 0, NEKOMOTE_MOUSE_PRESS, ts_ms) ==
             NEKOMOTE_OK);
 
     int drag_arena_frames = 0;
-    int prev_backdrop_right = 0;
+    int zero_redraw_drag_frames = 0;
+    int prev_vis_x = 0;
+    bool has_drag_surf = false;
+    nekomote_vk_rect drag_surf{};
     for (int frame = 0; frame < 36; ++frame)
     {
         f.host.wait_ready();
@@ -1448,16 +1454,26 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
                                                      &step_plan) == NEKOMOTE_OK);
         REQUIRE(step_plan.bg_dirty == 0);
         REQUIRE(step_plan.char_visible == 1);
+        REQUIRE(step_plan.char_drag_mode == 1);
         REQUIRE(step_plan.char_surface_rect.left == 0);
         REQUIRE(step_plan.char_surface_rect.top == 0);
-        REQUIRE(step_plan.char_surface_rect.right == kW);
-        REQUIRE(step_plan.char_surface_rect.bottom == kH);
-        ++drag_arena_frames;
-        if (frame >= 2)
+        if (!has_drag_surf)
         {
-            REQUIRE(step_plan.char_backdrop_rect.right >= prev_backdrop_right);
+            drag_surf = step_plan.char_surface_rect;
+            has_drag_surf = true;
+            REQUIRE((drag_surf.right < kW || drag_surf.bottom < kH));
         }
-        prev_backdrop_right = step_plan.char_backdrop_rect.right;
+        else
+        {
+            REQUIRE(step_plan.char_surface_rect.right == drag_surf.right);
+            REQUIRE(step_plan.char_surface_rect.bottom == drag_surf.bottom);
+            REQUIRE(step_plan.char_visual_x == prev_vis_x + 5);
+            REQUIRE(step_plan.char_offset_dirty == 1);
+        }
+        prev_vis_x = step_plan.char_visual_x;
+        ++drag_arena_frames;
+        if (step_plan.char_dirty == 0 && step_plan.char_offset_dirty == 1)
+            ++zero_redraw_drag_frames;
         if (step_plan.char_dirty != 0)
         {
             verify_non_overlapping_char_rects(step_plan);
@@ -1468,10 +1484,11 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
         }
     }
     REQUIRE(drag_arena_frames == 36);
+    REQUIRE(zero_redraw_drag_frames >= 30);
     REQUIRE(nekomote_wallpaper_mouse_button(wallpaper.get(), 0, NEKOMOTE_MOUSE_RELEASE,
                                             ts_ms + 5) == NEKOMOTE_OK);
 
-    // 松手后等待 350ms 延迟回切窗口期结束，校验自动原子收缩回紧凑稳态档位。
+    // 松手后等待 350ms 延迟回切窗口期结束，校验自动原子收缩回紧凑稳态档（Gear 1）。
     std::this_thread::sleep_for(std::chrono::milliseconds(370));
     f.host.wait_ready();
     REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 180.0) == NEKOMOTE_OK);
@@ -1479,6 +1496,7 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
     REQUIRE(nekomote_wallpaper_prepare_vk_layers(wallpaper.get(), 1.0f / 180.0f, 0,
                                                  &settle_plan) == NEKOMOTE_OK);
     REQUIRE(settle_plan.char_visible == 1);
+    REQUIRE(settle_plan.char_drag_mode == 0);
     REQUIRE(settle_plan.char_dirty == 1);
     const int settled_w = settle_plan.char_surface_rect.right - settle_plan.char_surface_rect.left;
     const int settled_h = settle_plan.char_surface_rect.bottom - settle_plan.char_surface_rect.top;
@@ -1492,6 +1510,83 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
     }
 
     f.host.wait_ready();
+    REQUIRE(f.host.validation_errors == 0);
+}
+
+TEST_CASE("Vulkan layered UI splits independent layers and skips GPU redraws on translation",
+          "[gpu][vulkan][ui][layered]")
+{
+    Fixture f;
+    render_vk::UiRenderer ui;
+    struct CompletionGuard
+    {
+        player::VkHost& host;
+        ~CompletionGuard()
+        {
+            host.wait_noexcept();
+        }
+    } completion{f.host};
+    REQUIRE(ui.init(f.host.context(), 640, 480));
+    REQUIRE(ui.init_font("", 24));
+    REQUIRE(ui.font()->prepare_text("60 FPS Sidebar"));
+
+    const auto draw_scene = [&](float sidebar_x, float sidebar_y)
+    {
+        ui.set_defer_recording(true);
+        ui.begin_frame();
+        ui.mark_layer(0);
+        ui.draw_rounded_rect(520.0f, 12.0f, 96.0f, 28.0f, 6.0f, {0.1f, 0.1f, 0.1f, 0.8f},
+                             {0.9f, 0.6f, 0.7f, 1.0f}, 1.0f);
+        ui.draw_text(530.0f, 18.0f, "60 FPS", 14.0f, {1, 1, 1, 1});
+        ui.mark_layer(1);
+        ui.draw_rounded_rect(580.0f, 420.0f, 40.0f, 40.0f, 8.0f, {0.2f, 0.2f, 0.2f, 0.9f},
+                             {0.9f, 0.6f, 0.7f, 1.0f}, 2.0f);
+        ui.mark_layer(2);
+        ui.draw_rounded_rect(sidebar_x, sidebar_y, 200.0f, 300.0f, 8.0f, {0.1f, 0.1f, 0.12f, 0.92f},
+                             {0.9f, 0.6f, 0.7f, 1.0f}, 2.0f);
+        ui.push_clip_rect(sidebar_x, sidebar_y, 200.0f, 44.0f);
+        ui.draw_text(sidebar_x + 12.0f, sidebar_y + 12.0f, "Sidebar", 16.0f, {1, 1, 1, 1});
+        ui.pop_clip_rect();
+        ui.end_frame();
+        ui.set_defer_recording(false);
+    };
+
+    std::array<render_vk::UiRenderer::LayeredSlotPlan, render_vk::UiRenderer::kLayeredSlotCount>
+        slots{};
+    draw_scene(40.0f, 30.0f);
+    ui.check_layered_slots(true, slots);
+    for (std::size_t k = 0; k < slots.size(); ++k)
+    {
+        REQUIRE(slots[k].visible);
+        REQUIRE(slots[k].content_dirty);
+    }
+    const auto initial_sidebar_rc = slots[2].screen_rect;
+    {
+        f.host.wait_ready();
+        const auto target = f.host.begin_frame(640, 480, false);
+        for (std::size_t k = 0; k < slots.size(); ++k)
+            ui.record_deferred_layer(target, k, slots[k].screen_rect);
+        f.host.present();
+        f.host.wait_ready();
+    }
+
+    // 拖动侧边栏（纯整数平移 +24, +12）：仅层 2 offset_dirty==true 且 content_dirty==false（0 Vulkan 重绘），
+    // 层 0 与层 1 均保持完全静止零脏区。
+    draw_scene(64.0f, 42.0f);
+    ui.check_layered_slots(false, slots);
+    REQUIRE(slots[0].visible);
+    REQUIRE_FALSE(slots[0].content_dirty);
+    REQUIRE_FALSE(slots[0].offset_dirty);
+    REQUIRE(slots[1].visible);
+    REQUIRE_FALSE(slots[1].content_dirty);
+    REQUIRE_FALSE(slots[1].offset_dirty);
+    REQUIRE(slots[2].visible);
+    REQUIRE_FALSE(slots[2].content_dirty);
+    REQUIRE(slots[2].offset_dirty);
+    REQUIRE(slots[2].screen_rect.left == initial_sidebar_rc.left + 24);
+    REQUIRE(slots[2].screen_rect.top == initial_sidebar_rc.top + 12);
+    REQUIRE(slots[2].screen_rect.width() == initial_sidebar_rc.width());
+    REQUIRE(slots[2].screen_rect.height() == initial_sidebar_rc.height());
     REQUIRE(f.host.validation_errors == 0);
 }
 #endif

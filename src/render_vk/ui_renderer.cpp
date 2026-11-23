@@ -198,6 +198,16 @@ struct UiRenderer::Impl
         RectPC constants;
         VkRect2D clip;
         VkImageView icon_view{VK_NULL_HANDLE};
+        std::uint8_t layer{0};
+    };
+    struct SlotCache
+    {
+        bool valid{false};
+        bool visible{false};
+        int vw{0}, vh{0};
+        ScreenRect screen_rect{};
+        std::vector<Vertex> vertices;
+        std::vector<Draw> draws;
     };
     struct Icon
     {
@@ -227,11 +237,9 @@ struct UiRenderer::Impl
     float alpha{1};
     std::size_t draw_call_count{0};
     bool defer_recording{false};
-    bool cached_valid{false};
-    int cached_width{0}, cached_height{0};
-    ScreenRect cached_live_bounds{};
-    std::vector<Vertex> cached_vertices;
-    std::vector<Draw> cached_draws;
+    bool vbo_uploaded_this_frame{false};
+    std::uint8_t current_layer{0};
+    std::array<SlotCache, UiRenderer::kLayeredSlotCount> slot_caches{};
 
     ~Impl()
     {
@@ -373,7 +381,7 @@ struct UiRenderer::Impl
         if (!draws.empty())
         {
             auto& prev = draws.back();
-            if (prev.kind == kind && prev.icon_view == icon_view &&
+            if (prev.layer == current_layer && prev.kind == kind && prev.icon_view == icon_view &&
                 prev.clip.offset.x == clip.offset.x && prev.clip.offset.y == clip.offset.y &&
                 prev.clip.extent.width == clip.extent.width &&
                 prev.clip.extent.height == clip.extent.height &&
@@ -384,7 +392,7 @@ struct UiRenderer::Impl
                 return;
             }
         }
-        draws.push_back({kind, first, count, pc, clip, icon_view});
+        draws.push_back({kind, first, count, pc, clip, icon_view, current_layer});
     }
 
     void ensure_vertex_buffer(std::size_t required)
@@ -453,7 +461,7 @@ void UiRenderer::resize(int viewport_width, int viewport_height)
     if (impl_ && viewport_width > 0 && viewport_height > 0)
     {
         if (impl_->width != viewport_width || impl_->height != viewport_height)
-            impl_->cached_valid = false;
+            invalidate_layered_cache();
         impl_->width = viewport_width;
         impl_->height = viewport_height;
     }
@@ -518,6 +526,8 @@ void UiRenderer::begin_frame()
     impl_->draws.clear();
     impl_->clips.clear();
     impl_->draw_call_count = 0;
+    impl_->vbo_uploaded_this_frame = false;
+    impl_->current_layer = 0;
 }
 
 void UiRenderer::end_frame()
@@ -861,24 +871,34 @@ void UiRenderer::set_defer_recording(bool defer) noexcept
         impl_->defer_recording = defer;
 }
 
+void UiRenderer::mark_layer(std::size_t layer_index) noexcept
+{
+    if (impl_)
+        impl_->current_layer =
+            static_cast<std::uint8_t>(std::min(layer_index, kLayeredSlotCount - 1U));
+}
+
 void UiRenderer::invalidate_layered_cache() noexcept
 {
     if (!impl_)
         return;
-    impl_->cached_valid = false;
-    impl_->cached_live_bounds = {};
-    impl_->cached_vertices.clear();
-    impl_->cached_draws.clear();
+    for (auto& c : impl_->slot_caches)
+    {
+        c.valid = false;
+        c.visible = false;
+        c.vw = c.vh = 0;
+        c.screen_rect = {};
+        c.vertices.clear();
+        c.draws.clear();
+    }
 }
 
-bool UiRenderer::check_layered_dirty(bool force_full, ScreenRect& out_dirty,
-                                     ScreenRect& out_live_bounds, bool& out_visible)
+void UiRenderer::check_layered_slots(bool force_full,
+                                     std::array<LayeredSlotPlan, kLayeredSlotCount>& out_slots)
 {
-    out_dirty = {};
-    out_live_bounds = {};
-    out_visible = false;
+    out_slots = {};
     if (!impl_ || !impl_->initialized || impl_->width <= 0 || impl_->height <= 0)
-        return false;
+        return;
     auto& p = *impl_;
 
     bool atlas_changed = false;
@@ -934,62 +954,147 @@ bool UiRenderer::check_layered_dirty(bool force_full, ScreenRect& out_dirty,
         return {left, top, right, bottom};
     };
 
-    for (const auto& d : p.draws)
-        out_live_bounds = union_screen(out_live_bounds, draw_screen_bounds(d, p.vertices, p.width, p.height));
-    out_visible = !out_live_bounds.empty();
-
-    const auto same_draw = [&](const Impl::Draw& a, const Impl::Draw& b) noexcept -> bool
+    const auto is_full_clip = [](const VkRect2D& c, int vw, int vh) noexcept -> bool
     {
-        if (a.kind != b.kind || a.count != b.count || a.icon_view != b.icon_view ||
-            a.clip.offset.x != b.clip.offset.x || a.clip.offset.y != b.clip.offset.y ||
-            a.clip.extent.width != b.clip.extent.width ||
-            a.clip.extent.height != b.clip.extent.height)
-            return false;
-        if (std::memcmp(&a.constants, &b.constants, sizeof(RectPC)) != 0)
-            return false;
-        if (a.count == 0)
-            return true;
-        if (a.first + a.count > p.vertices.size() ||
-            b.first + b.count > p.cached_vertices.size())
-            return false;
-        return std::memcmp(&p.vertices[a.first], &p.cached_vertices[b.first],
-                           static_cast<std::size_t>(a.count) * sizeof(Impl::Vertex)) == 0;
+        return c.offset.x == 0 && c.offset.y == 0 &&
+               static_cast<int>(c.extent.width) == vw &&
+               static_cast<int>(c.extent.height) == vh;
     };
 
-    if (force_full || atlas_changed || !p.cached_valid || p.cached_width != p.width ||
-        p.cached_height != p.height)
+    for (std::size_t k = 0; k < kLayeredSlotCount; ++k)
     {
-        out_dirty = union_screen(p.cached_live_bounds, out_live_bounds);
-        return !out_dirty.empty() || force_full;
+        auto& cache = p.slot_caches[k];
+        auto& out = out_slots[k];
+
+        ScreenRect bounds{};
+        std::size_t layer_draw_count = 0;
+        for (const auto& d : p.draws)
+        {
+            if (d.layer != k)
+                continue;
+            ++layer_draw_count;
+            bounds = union_screen(bounds, draw_screen_bounds(d, p.vertices, p.width, p.height));
+        }
+
+        if (bounds.empty() || layer_draw_count == 0)
+        {
+            out.visible = false;
+            out.content_dirty = force_full || cache.visible;
+            out.offset_dirty = false;
+            out.screen_rect = {};
+            cache.valid = true;
+            cache.visible = false;
+            cache.vw = p.width;
+            cache.vh = p.height;
+            cache.screen_rect = {};
+            cache.draws.clear();
+            cache.vertices.clear();
+            continue;
+        }
+
+        out.visible = true;
+        out.screen_rect = bounds;
+
+        const bool can_compare = !force_full && !atlas_changed && cache.valid && cache.visible &&
+                                 cache.vw == p.width && cache.vh == p.height &&
+                                 cache.screen_rect.width() == bounds.width() &&
+                                 cache.screen_rect.height() == bounds.height() &&
+                                 cache.draws.size() == layer_draw_count;
+
+        const int dx = bounds.left - cache.screen_rect.left;
+        const int dy = bounds.top - cache.screen_rect.top;
+        bool same_under_translation = can_compare;
+
+        if (same_under_translation)
+        {
+            std::size_t ci = 0;
+            for (const auto& a : p.draws)
+            {
+                if (a.layer != k)
+                    continue;
+                const auto& b = cache.draws[ci++];
+                if (a.kind != b.kind || a.count != b.count || a.icon_view != b.icon_view ||
+                    std::memcmp(&a.constants, &b.constants, sizeof(RectPC)) != 0)
+                {
+                    same_under_translation = false;
+                    break;
+                }
+                const bool a_full = is_full_clip(a.clip, p.width, p.height);
+                const bool b_full = is_full_clip(b.clip, cache.vw, cache.vh);
+                if (a_full != b_full)
+                {
+                    same_under_translation = false;
+                    break;
+                }
+                if (!a_full &&
+                    (a.clip.offset.x - b.clip.offset.x != dx ||
+                     a.clip.offset.y - b.clip.offset.y != dy ||
+                     a.clip.extent.width != b.clip.extent.width ||
+                     a.clip.extent.height != b.clip.extent.height))
+                {
+                    same_under_translation = false;
+                    break;
+                }
+                if (a.first + a.count > p.vertices.size() ||
+                    b.first + b.count > cache.vertices.size())
+                {
+                    same_under_translation = false;
+                    break;
+                }
+                const float fdx = static_cast<float>(dx);
+                const float fdy = static_cast<float>(dy);
+                for (std::uint32_t vi = 0; vi < a.count; ++vi)
+                {
+                    const auto& va = p.vertices[a.first + vi];
+                    const auto& vb = cache.vertices[b.first + vi];
+                    if (std::abs((va.x - vb.x) - fdx) > 0.02f ||
+                        std::abs((va.y - vb.y) - fdy) > 0.02f || va.u != vb.u || va.v != vb.v)
+                    {
+                        same_under_translation = false;
+                        break;
+                    }
+                }
+                if (!same_under_translation)
+                    break;
+            }
+        }
+
+        if (same_under_translation)
+        {
+            out.content_dirty = false;
+            out.offset_dirty = (dx != 0 || dy != 0);
+            if (out.offset_dirty)
+            {
+                cache.screen_rect = bounds;
+                const float fdx = static_cast<float>(dx);
+                const float fdy = static_cast<float>(dy);
+                for (auto& v : cache.vertices)
+                {
+                    v.x += fdx;
+                    v.y += fdy;
+                }
+                for (auto& d : cache.draws)
+                {
+                    if (!is_full_clip(d.clip, cache.vw, cache.vh))
+                    {
+                        d.clip.offset.x += dx;
+                        d.clip.offset.y += dy;
+                    }
+                }
+            }
+        }
+        else
+        {
+            out.content_dirty = true;
+            out.offset_dirty = (!cache.valid || !cache.visible || dx != 0 || dy != 0);
+        }
     }
-
-    const std::size_t new_n = p.draws.size();
-    const std::size_t old_n = p.cached_draws.size();
-    std::size_t prefix = 0;
-    while (prefix < new_n && prefix < old_n && same_draw(p.draws[prefix], p.cached_draws[prefix]))
-        ++prefix;
-    if (prefix == new_n && prefix == old_n)
-        return false;
-
-    std::size_t suffix = 0;
-    while (prefix + suffix < new_n && prefix + suffix < old_n &&
-           same_draw(p.draws[new_n - 1U - suffix], p.cached_draws[old_n - 1U - suffix]))
-        ++suffix;
-
-    ScreenRect diff{};
-    for (std::size_t i = prefix; i < old_n - suffix; ++i)
-        diff = union_screen(diff, draw_screen_bounds(p.cached_draws[i], p.cached_vertices,
-                                                     p.cached_width, p.cached_height));
-    for (std::size_t i = prefix; i < new_n - suffix; ++i)
-        diff = union_screen(diff, draw_screen_bounds(p.draws[i], p.vertices, p.width, p.height));
-
-    out_dirty = diff;
-    return !out_dirty.empty();
 }
 
-void UiRenderer::record_deferred_region(Target target, ScreenRect dirty_region)
+void UiRenderer::record_deferred_layer(Target target, std::size_t layer_index,
+                                       ScreenRect layer_rect)
 {
-    if (!impl_ || !impl_->initialized || dirty_region.empty())
+    if (!impl_ || !impl_->initialized || layer_index >= kLayeredSlotCount || layer_rect.empty())
         return;
     auto& p = *impl_;
     if (p.draws.empty() || p.vertices.empty())
@@ -998,13 +1103,18 @@ void UiRenderer::record_deferred_region(Target target, ScreenRect dirty_region)
         target.height != p.height)
         throw std::runtime_error("invalid deferred Vulkan UI target");
 
-    p.ensure_vertex_buffer(p.vertices.size() * sizeof(Impl::Vertex));
-    std::memcpy(p.vbo.mapped_data, p.vertices.data(), p.vertices.size() * sizeof(Impl::Vertex));
+    if (!p.vbo_uploaded_this_frame)
+    {
+        p.ensure_vertex_buffer(p.vertices.size() * sizeof(Impl::Vertex));
+        std::memcpy(p.vbo.mapped_data, p.vertices.data(),
+                    p.vertices.size() * sizeof(Impl::Vertex));
+        p.vbo_uploaded_this_frame = true;
+    }
 
-    const int area_left = std::clamp(dirty_region.left, 0, p.width);
-    const int area_right = std::clamp(dirty_region.right, 0, p.width);
-    const int area_top = std::clamp(p.height - dirty_region.bottom, 0, p.height);
-    const int area_bottom = std::clamp(p.height - dirty_region.top, 0, p.height);
+    const int area_left = std::clamp(layer_rect.left, 0, p.width);
+    const int area_right = std::clamp(layer_rect.right, 0, p.width);
+    const int area_top = std::clamp(p.height - layer_rect.bottom, 0, p.height);
+    const int area_bottom = std::clamp(p.height - layer_rect.top, 0, p.height);
     if (area_right <= area_left || area_bottom <= area_top)
         return;
 
@@ -1033,8 +1143,23 @@ void UiRenderer::record_deferred_region(Target target, ScreenRect dirty_region)
     vkCmdBindVertexBuffers(commands, 0, 1, &p.vbo.handle, &offset);
     VkPipeline last_pipeline = VK_NULL_HANDLE;
     VkImageView last_view = VK_NULL_HANDLE;
+
+    auto& cache = p.slot_caches[layer_index];
+    cache.draws.clear();
+    cache.vertices.clear();
     for (const auto& draw : p.draws)
     {
+        if (draw.layer != layer_index)
+            continue;
+        Impl::Draw cached_draw = draw;
+        cached_draw.first = static_cast<std::uint32_t>(cache.vertices.size());
+        if (draw.count > 0 && draw.first + draw.count <= p.vertices.size())
+        {
+            cache.vertices.insert(cache.vertices.end(), p.vertices.begin() + draw.first,
+                                  p.vertices.begin() + draw.first + draw.count);
+        }
+        cache.draws.push_back(cached_draw);
+
         if (!draw.clip.extent.width || !draw.clip.extent.height)
             continue;
         const VkImageView view =
@@ -1083,55 +1208,12 @@ void UiRenderer::record_deferred_region(Target target, ScreenRect dirty_region)
         ++p.draw_call_count;
     }
     vkCmdEndRendering(commands);
-}
 
-void UiRenderer::commit_layered_cache()
-{
-    if (!impl_ || !impl_->initialized)
-        return;
-    auto& p = *impl_;
-    p.cached_width = p.width;
-    p.cached_height = p.height;
-    p.cached_vertices = p.vertices;
-    p.cached_draws = p.draws;
-    ScreenRect live{};
-    for (const auto& d : p.draws)
-    {
-        if (d.count == 0 || d.first + d.count > p.vertices.size() || d.clip.extent.width == 0 ||
-            d.clip.extent.height == 0)
-            continue;
-        float x0 = static_cast<float>(p.width);
-        float y0 = static_cast<float>(p.height);
-        float x1 = 0.0f;
-        float y1 = 0.0f;
-        for (std::uint32_t i = d.first; i < d.first + d.count; ++i)
-        {
-            x0 = std::min(x0, p.vertices[i].x);
-            y0 = std::min(y0, p.vertices[i].y);
-            x1 = std::max(x1, p.vertices[i].x);
-            y1 = std::max(y1, p.vertices[i].y);
-        }
-        const int clip_r = d.clip.offset.x + static_cast<int>(d.clip.extent.width);
-        const int clip_b = d.clip.offset.y + static_cast<int>(d.clip.extent.height);
-        const int left = std::clamp(std::max(static_cast<int>(std::floor(x0)) - 2, d.clip.offset.x),
-                                    0, p.width);
-        const int top = std::clamp(std::max(static_cast<int>(std::floor(y0)) - 2, d.clip.offset.y),
-                                   0, p.height);
-        const int right =
-            std::clamp(std::min(static_cast<int>(std::ceil(x1)) + 2, clip_r), 0, p.width);
-        const int bottom =
-            std::clamp(std::min(static_cast<int>(std::ceil(y1)) + 2, clip_b), 0, p.height);
-        if (right > left && bottom > top)
-        {
-            if (live.empty())
-                live = {left, top, right, bottom};
-            else
-                live = {std::min(live.left, left), std::min(live.top, top),
-                        std::max(live.right, right), std::max(live.bottom, bottom)};
-        }
-    }
-    p.cached_live_bounds = live;
-    p.cached_valid = true;
+    cache.valid = true;
+    cache.visible = true;
+    cache.vw = p.width;
+    cache.vh = p.height;
+    cache.screen_rect = layer_rect;
 }
 
 } // namespace nekomote::render_vk

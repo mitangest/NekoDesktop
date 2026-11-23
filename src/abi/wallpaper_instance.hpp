@@ -58,7 +58,8 @@ class WallpaperInstance
                                      nekomote_vk_layer_plan* out_plan);
     nekomote_error record_vk_bg(render_vk::Target target);
     nekomote_error record_vk_char(render_vk::Target target);
-    nekomote_error record_vk_ui(render_vk::Target target, nekomote_vk_rect dirty_rect);
+    nekomote_error record_vk_ui_layer(render_vk::Target target, int32_t layer_index,
+                                      nekomote_vk_rect layer_rect);
 #endif
     ~WallpaperInstance();
     WallpaperInstance(const WallpaperInstance&) = delete;
@@ -263,13 +264,26 @@ class WallpaperInstance
         bool prepared_has_bg_cmds{false};
         bool prepared_in_crossfade{false};
         float prepared_fade_alpha{1.0f};
-        bool prepared_ui_commit_pending{false};
         bool prepared_used_triangle_diff{false};
+        bool prepared_drag_mode{false};
+        float prepared_shift_x{0.0f};
+        float prepared_shift_y{0.0f};
+        float prepared_raw_dx{0.0f};
+        float prepared_raw_dy{0.0f};
         std::span<const RenderVertex> prepared_char_verts{};
 
         render_vk::ScreenRect char_surf{};
         render_vk::ScreenRect prev_screen_char_bounds{};
         bool was_drag_arena{false};
+        Vec2 drag_anchor_origin{};
+        float drag_anchor_scale{1.0f};
+        int drag_base_left{0};
+        int drag_base_top{0};
+        int drag_surf_w{0};
+        int drag_surf_h{0};
+        int last_char_vis_x{0};
+        int last_char_vis_y{0};
+        bool has_char_vis_pos{false};
         std::chrono::steady_clock::time_point drag_arena_until{};
         int shrink_hold_frames{0};
         bool last_char_visible{false};
@@ -299,12 +313,20 @@ class WallpaperInstance
             prepared_has_bg_cmds = false;
             prepared_in_crossfade = false;
             prepared_fade_alpha = 1.0f;
-            prepared_ui_commit_pending = false;
             prepared_used_triangle_diff = false;
+            prepared_drag_mode = false;
+            prepared_shift_x = prepared_shift_y = 0.0f;
+            prepared_raw_dx = prepared_raw_dy = 0.0f;
             prepared_char_verts = {};
             char_surf = {};
             prev_screen_char_bounds = {};
             was_drag_arena = false;
+            drag_anchor_origin = {};
+            drag_anchor_scale = 1.0f;
+            drag_base_left = drag_base_top = 0;
+            drag_surf_w = drag_surf_h = 0;
+            last_char_vis_x = last_char_vis_y = 0;
+            has_char_vis_pos = false;
             drag_arena_until = {};
             shrink_hold_frames = 0;
             last_char_visible = false;

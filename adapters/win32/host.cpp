@@ -3168,8 +3168,13 @@ void Host::Impl::flush_coalesced_pointer()
                                (movesize || lbutton_down || rbutton_down);
     if (external_drag)
     {
-        // 拖动外部应用窗口、桌面框选或按住非壁纸控件移动鼠标期间：不更新视线跟随也不唤醒高精度交互重绘，
-        // 松开鼠标后下一帧因 last_polled_cursor_ 未变而自动无缝补齐最新光标位置。
+        // 拖动外部应用窗口、桌面框选或按住非壁纸控件移动鼠标期间：
+        // 保持角色视线实时跟随光标（配合窗口拖动期 30 FPS 节流维持低功耗），仅隐藏输入盾避免抢占外部焦点与拖拽。
+        if (pt.x != last_polled_cursor_.x || pt.y != last_polled_cursor_.y)
+        {
+            last_polled_cursor_ = pt;
+            forward_gaze_position(pt);
+        }
         if (options_.mode == HostMode::wallpaper)
         {
             if (movesize || !input_shield_.is_visible())
@@ -3513,10 +3518,20 @@ void Host::Impl::render()
 
         if (plan.frame_dirty != 0)
         {
-            const bool need_vk =
-                (plan.bg_dirty != 0 && plan.bg_transparent_empty == 0) ||
-                (plan.char_dirty != 0 && plan.char_visible != 0) ||
-                (plan.ui_dirty != 0 && plan.ui_visible != 0);
+            bool any_ui_content = false;
+            for (int32_t k = 0; k < NEKOMOTE_VK_UI_LAYER_COUNT; ++k)
+            {
+                const auto& lp = plan.ui_layers[k];
+                if (lp.visible != 0 && lp.content_dirty != 0 &&
+                    lp.screen_rect.right > lp.screen_rect.left &&
+                    lp.screen_rect.bottom > lp.screen_rect.top)
+                {
+                    any_ui_content = true;
+                    break;
+                }
+            }
+            const bool need_vk = (plan.bg_dirty != 0 && plan.bg_transparent_empty == 0) ||
+                                 (plan.char_dirty != 0 && plan.char_visible != 0) || any_ui_content;
             if (need_vk)
             {
                 nekomote_vk_target target{};
@@ -3543,15 +3558,22 @@ void Host::Impl::render()
                     vk_presenter_.record_prepare_char_backdrop(plan.char_backdrop_rect);
                     check(nekomote_wallpaper_record_vk_char(wallpaper_, target),
                           "record Vulkan character");
-                    vk_presenter_.record_char_blit(plan.char_surface_rect,
-                                                   plan.char_dirty_rect);
+                    vk_presenter_.record_char_blit(plan.char_surface_rect, plan.char_dirty_rect);
                 }
-                if (plan.ui_dirty != 0 && plan.ui_visible != 0)
+                for (int32_t k = 0; k < NEKOMOTE_VK_UI_LAYER_COUNT; ++k)
                 {
-                    vk_presenter_.record_clear_rect(plan.ui_dirty_rect);
-                    check(nekomote_wallpaper_record_vk_ui(wallpaper_, target, plan.ui_dirty_rect),
-                          "record Vulkan UI");
-                    vk_presenter_.record_ui_blit(plan.ui_dirty_rect);
+                    const auto& lp = plan.ui_layers[k];
+                    if (lp.visible != 0 && lp.content_dirty != 0 &&
+                        lp.screen_rect.right > lp.screen_rect.left &&
+                        lp.screen_rect.bottom > lp.screen_rect.top)
+                    {
+                        vk_presenter_.record_clear_rect(lp.screen_rect);
+                        check(nekomote_wallpaper_record_vk_ui_layer(wallpaper_, target, k,
+                                                                    lp.screen_rect),
+                              "record Vulkan UI layer");
+                        vk_presenter_.record_ui_layer_blit(static_cast<std::size_t>(k),
+                                                           lp.screen_rect);
+                    }
                 }
             }
 
@@ -3628,8 +3650,8 @@ void Host::Impl::render()
     if (live_mode && external_movesize_active_.load(std::memory_order_relaxed) &&
         !interactive_button_held_ && !input_shield_.is_button_held())
     {
-        if (effective_fps == 0 || effective_fps > 20)
-            effective_fps = 20;
+        if (effective_fps == 0 || effective_fps > 30)
+            effective_fps = 30;
     }
     if (effective_fps > 0)
     {

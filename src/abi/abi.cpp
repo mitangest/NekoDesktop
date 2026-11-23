@@ -1595,9 +1595,10 @@ extern "C"
 #endif
     }
 
-    nekomote_error nekomote_wallpaper_record_vk_ui(nekomote_wallpaper* wp,
-                                                   nekomote_vk_target target,
-                                                   nekomote_vk_rect dirty_rect)
+    nekomote_error nekomote_wallpaper_record_vk_ui_layer(nekomote_wallpaper* wp,
+                                                         nekomote_vk_target target,
+                                                         int32_t layer_index,
+                                                         nekomote_vk_rect layer_rect)
     {
         if (!wp || !wp->instance)
         {
@@ -1610,10 +1611,12 @@ extern "C"
         vk_target.image_view = static_cast<VkImageView>(target.image_view);
         vk_target.width = target.width;
         vk_target.height = target.height;
-        return wallpaper_call([&] { return wp->instance->record_vk_ui(vk_target, dirty_rect); });
+        return wallpaper_call(
+            [&] { return wp->instance->record_vk_ui_layer(vk_target, layer_index, layer_rect); });
 #else
         (void)target;
-        (void)dirty_rect;
+        (void)layer_index;
+        (void)layer_rect;
         set_error(NEKOMOTE_ERROR_UNSUPPORTED, "Vulkan backend not built");
         return NEKOMOTE_ERROR_UNSUPPORTED;
 #endif

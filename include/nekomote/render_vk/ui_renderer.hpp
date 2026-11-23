@@ -7,6 +7,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -60,13 +61,24 @@ class UiRenderer : public nekomote::ui::Painter
     std::size_t draw_call_count() const;
     void reset_draw_call_count();
 
-    // 分层 DirectComposition 增量 UI 合成接口：仅在文字/控件实际变化时录制脏区渲染命令。
+    static constexpr std::size_t kLayeredSlotCount = 3;
+
+    struct LayeredSlotPlan
+    {
+        bool visible{false};
+        bool content_dirty{false};
+        bool offset_dirty{false};
+        ScreenRect screen_rect{};
+    };
+
+    // 分层 DirectComposition 独立控件槽增量合成接口（0=FPS浮层, 1=浮动图标, 2=侧边栏）：
+    // 支持平移不变内容比对（拖动侧边栏/图标时 0 重绘仅整数 SetOffset）并彻底消除透明 UI 层横跨覆盖角色。
     void set_defer_recording(bool defer) noexcept;
+    void mark_layer(std::size_t layer_index) noexcept;
     void invalidate_layered_cache() noexcept;
-    bool check_layered_dirty(bool force_full, ScreenRect& out_dirty, ScreenRect& out_live_bounds,
-                             bool& out_visible);
-    void record_deferred_region(Target target, ScreenRect dirty_region);
-    void commit_layered_cache();
+    void check_layered_slots(bool force_full,
+                             std::array<LayeredSlotPlan, kLayeredSlotCount>& out_slots);
+    void record_deferred_layer(Target target, std::size_t layer_index, ScreenRect layer_rect);
 
   private:
     struct Impl;
