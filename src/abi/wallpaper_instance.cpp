@@ -1530,10 +1530,11 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
         }
     }
 
-    // 3. 双档无闪烁原子交换链（稳态紧凑不透明底图内联 <-> 拖拽期锚定紧凑透明整数偏移）：
+    // 3. 双档无闪烁原子交换链（稳态紧凑不透明底图内联 <-> 拖拽期固定全视口原点透明增量脏区）：
     //    - 稳态档 (Gear 1)：紧凑 64px 整数对齐 IGNORE 底图内联交换链，终生不调用 SetOffsetX/Y，开启 DWM 前向遮挡剔除；
-    //    - 拖拽档 (Gear 2)：锚定紧凑透明 PREMULTIPLIED 交换链（保持 ~4MB 紧凑尺寸，无需升级至全屏 16MB），
-    //      纯拖拽平移零重绘、零背景扭曲、零角色抽动、纯整数 SetOffsetX/Y 免除核显双线性滤波。
+    //    - 拖拽档 (Gear 2)：固定全视口原点 (0, 0) 的透明 PREMULTIPLIED 交换链，终生不调用 SetOffsetX/Y、零重锚定、
+    //      零交换链抖动重建，彻底根除半身超视口模型（cutoff_y）裁切、DXGI/DComp 跨队列抽搐与背景扭曲；
+    //      通过紧凑角色包围盒脏矩形与最小脏槽复用，仅清空/渲染/拷贝/提交角色实际经过区域。
     const RenderFrame current_frame =
         in_crossfade ? controller_.current_instance()->frame()
                      : interpolate_character_frame(controller_.current_instance(),
@@ -1584,6 +1585,7 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
             layered_vk_.prev_screen_char_bounds = {};
             layered_vk_.was_drag_arena = false;
             layered_vk_.has_char_vis_pos = false;
+            layered_vk_.has_last_char_origin = false;
         }
     }
     else
@@ -1598,83 +1600,16 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
         const render_vk::ScreenRect prev_surf = layered_vk_.char_surf;
         const bool prev_drag_mode = layered_vk_.was_drag_arena;
         const Vec2 cur_origin = controller_.origin();
-        const float cur_scale = controller_.scale();
-
-        bool gear_or_surf_changed = false;
-        int vis_x = 0;
-        int vis_y = 0;
-        float shift_x = 0.0f;
-        float shift_y = 0.0f;
-        float raw_dx = 0.0f;
-        float raw_dy = 0.0f;
-        render_vk::ScreenRect local_full{};
 
         if (drag_arena_active)
         {
-            bool need_reanchor = !layered_vk_.was_drag_arena ||
-                                 std::abs(cur_scale - layered_vk_.drag_anchor_scale) > 1e-4f ||
-                                 layered_vk_.drag_surf_w <= 0 || layered_vk_.drag_surf_h <= 0;
-            const render_vk::ScreenRect raw_unclamped =
-                compute_visible_char_bounds_unclamped(current_frame, cx, cy, char_alpha, mirror);
-            if (!need_reanchor)
-            {
-                const float dx_f = cur_origin.x - layered_vk_.drag_anchor_origin.x;
-                const float dy_f = cur_origin.y - layered_vk_.drag_anchor_origin.y;
-                const float sx0 = static_cast<float>(raw_unclamped.left) -
-                                  (static_cast<float>(layered_vk_.drag_base_left) + dx_f);
-                const float sy0 = static_cast<float>(raw_unclamped.top) -
-                                  (static_cast<float>(layered_vk_.drag_base_top) + dy_f);
-                const float sx1 = static_cast<float>(raw_unclamped.right) -
-                                  (static_cast<float>(layered_vk_.drag_base_left) + dx_f);
-                const float sy1 = static_cast<float>(raw_unclamped.bottom) -
-                                  (static_cast<float>(layered_vk_.drag_base_top) + dy_f);
-                if (sx0 < 2.0f || sy0 < 2.0f ||
-                    sx1 > static_cast<float>(layered_vk_.drag_surf_w - 2) ||
-                    sy1 > static_cast<float>(layered_vk_.drag_surf_h - 2))
-                {
-                    need_reanchor = true;
-                }
-            }
-
-            if (need_reanchor)
-            {
-                const render_vk::ScreenRect base_rc =
-                    raw_unclamped.empty() ? char_bounds : raw_unclamped;
-                const int cw = std::clamp(align_up_step(base_rc.width() + 128, 64), 64, w);
-                const int ch = std::clamp(align_up_step(base_rc.height() + 128, 64), 64, h);
-                layered_vk_.drag_anchor_origin = cur_origin;
-                layered_vk_.drag_anchor_scale = cur_scale;
-                layered_vk_.drag_base_left = (base_rc.left + base_rc.right - cw) / 2;
-                layered_vk_.drag_base_top = (base_rc.top + base_rc.bottom - ch) / 2;
-                layered_vk_.drag_surf_w = cw;
-                layered_vk_.drag_surf_h = ch;
-                layered_vk_.char_surf = {0, 0, cw, ch};
-                layered_vk_.was_drag_arena = true;
-                layered_vk_.shrink_hold_frames = 0;
-                gear_or_surf_changed = true;
-            }
-
-            const float dx_f = cur_origin.x - layered_vk_.drag_anchor_origin.x;
-            const float dy_f = cur_origin.y - layered_vk_.drag_anchor_origin.y;
-            vis_x = layered_vk_.drag_base_left + static_cast<int>(std::lround(dx_f));
-            vis_y = layered_vk_.drag_base_top + static_cast<int>(std::lround(dy_f));
-            shift_x = static_cast<float>(layered_vk_.drag_base_left) + dx_f;
-            shift_y = static_cast<float>(layered_vk_.drag_base_top) + dy_f;
-            raw_dx = mirror ? -dx_f : dx_f;
-            raw_dy = dy_f;
-
-            const render_vk::ScreenRect base_rc =
-                raw_unclamped.empty() ? char_bounds : raw_unclamped;
-            local_full = {
-                std::clamp(static_cast<int>(std::floor(static_cast<float>(base_rc.left) - shift_x)),
-                           0, layered_vk_.drag_surf_w),
-                std::clamp(static_cast<int>(std::floor(static_cast<float>(base_rc.top) - shift_y)),
-                           0, layered_vk_.drag_surf_h),
-                std::clamp(static_cast<int>(std::ceil(static_cast<float>(base_rc.right) - shift_x)),
-                           0, layered_vk_.drag_surf_w),
-                std::clamp(
-                    static_cast<int>(std::ceil(static_cast<float>(base_rc.bottom) - shift_y)), 0,
-                    layered_vk_.drag_surf_h)};
+            // 拖拽档固定全视口原点 (0, 0) 的透明 PREMULTIPLIED 交换链：
+            // 1. 无论半身模型几何体超出视口多少像素、无论朝任意方向拖拽或缩放，绝不发生边缘裁切；
+            // 2. 交换链创建后终生固定于 (0, 0) 且尺寸恒定，杜绝 mid-drag 重建与 DXGI/DComp 跨通道抽搐；
+            // 3. 仍严格保持增量局部清空、最小脏槽 Vulkan Blit 与 Present1 角色包围盒脏矩形提交。
+            layered_vk_.char_surf = {0, 0, w, h};
+            layered_vk_.was_drag_arena = true;
+            layered_vk_.shrink_hold_frames = 0;
         }
         else
         {
@@ -1721,32 +1656,24 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
                     layered_vk_.shrink_hold_frames = 0;
                 }
             }
-
-            const auto& surf_g1 = layered_vk_.char_surf;
-            gear_or_surf_changed =
-                prev_drag_mode || (surf_g1.left != prev_surf.left || surf_g1.top != prev_surf.top ||
-                                   surf_g1.right != prev_surf.right ||
-                                   surf_g1.bottom != prev_surf.bottom);
-            vis_x = surf_g1.left;
-            vis_y = surf_g1.top;
-            local_full = {std::clamp(char_bounds.left - surf_g1.left, 0, surf_g1.width()),
-                          std::clamp(char_bounds.top - surf_g1.top, 0, surf_g1.height()),
-                          std::clamp(char_bounds.right - surf_g1.left, 0, surf_g1.width()),
-                          std::clamp(char_bounds.bottom - surf_g1.top, 0, surf_g1.height())};
         }
 
         const render_vk::ScreenRect surf = layered_vk_.char_surf;
         const int surf_w = std::max(1, surf.right - surf.left);
         const int surf_h = std::max(1, surf.bottom - surf.top);
-        const bool surf_changed = gear_or_surf_changed;
+        const bool surf_changed =
+            (prev_drag_mode != drag_arena_active) ||
+            (surf.left != prev_surf.left || surf.top != prev_surf.top ||
+             surf.right != prev_surf.right || surf.bottom != prev_surf.bottom);
         const bool bg_forced_char_refresh =
             (!drag_arena_active && !transparent_background_ && bg_dirty);
-
-        layered_vk_.prepared_drag_mode = drag_arena_active;
-        layered_vk_.prepared_shift_x = shift_x;
-        layered_vk_.prepared_shift_y = shift_y;
-        layered_vk_.prepared_raw_dx = raw_dx;
-        layered_vk_.prepared_raw_dy = raw_dy;
+        const int vis_x = surf.left;
+        const int vis_y = surf.top;
+        const render_vk::ScreenRect local_full{
+            std::clamp(char_bounds.left - surf.left, 0, surf_w),
+            std::clamp(char_bounds.top - surf.top, 0, surf_h),
+            std::clamp(char_bounds.right - surf.left, 0, surf_w),
+            std::clamp(char_bounds.bottom - surf.top, 0, surf_h)};
 
         out_plan->char_drag_mode = drag_arena_active ? 1 : 0;
         out_plan->char_visual_x = vis_x;
@@ -1760,12 +1687,11 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
         layered_vk_.has_char_vis_pos = true;
 
         out_plan->char_surface_rect = to_abi_rect(surf);
-        const render_vk::ScreenRect cur_draw_bounds = drag_arena_active ? local_full : char_bounds;
         const render_vk::ScreenRect backdrop_rc =
             (surf_changed || bg_forced_char_refresh || layered_vk_.prev_screen_char_bounds.empty())
                 ? surf
                 : intersect_screen_rect(
-                      surf, union_screen_rect(layered_vk_.prev_screen_char_bounds, cur_draw_bounds));
+                      surf, union_screen_rect(layered_vk_.prev_screen_char_bounds, char_bounds));
         out_plan->char_backdrop_rect =
             to_abi_rect(backdrop_rc.empty() ? surf : backdrop_rc);
 
@@ -1790,9 +1716,16 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
                 ? 0.002f
                 : 0.006f;
 
+        // 角色整体刚体原点移动（拖拽/缩放）时，全部顶点均发生位移，直接走 O(1) 前后包围盒并集脏区快路径，
+        // 避免逐三角形写入 32x32 网格的冗余 CPU 开销；光标停顿与松手余震期自动恢复精细瓦片增量比对。
+        const bool origin_moved =
+            !layered_vk_.has_last_char_origin ||
+            std::abs(cur_origin.x - layered_vk_.last_char_origin.x) > 1e-4f ||
+            std::abs(cur_origin.y - layered_vk_.last_char_origin.y) > 1e-4f;
+
         const bool can_diff_triangles =
             !force_refresh && !surf_changed && !bg_forced_char_refresh && !in_crossfade &&
-            layered_vk_.last_char_valid && layered_vk_.last_char_visible &&
+            !origin_moved && layered_vk_.last_char_valid && layered_vk_.last_char_visible &&
             !layered_vk_.last_in_crossfade && layered_vk_.last_mirror == mirror &&
             std::abs(layered_vk_.last_char_alpha - char_alpha) <= 0.001f &&
             layered_vk_.last_char_renderer == vk_renderer_.get() &&
@@ -1815,10 +1748,8 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
             constexpr float kIncludeColEps = 0.002f;
             for (std::size_t i = 0; i < nv; ++i)
             {
-                const float cv_x = drag_arena_active ? (cv[i].x - raw_dx) : cv[i].x;
-                const float cv_y = drag_arena_active ? (cv[i].y - raw_dy) : cv[i].y;
-                const float dx = std::abs(cv_x - pv[i].x);
-                const float dy = std::abs(cv_y - pv[i].y);
+                const float dx = std::abs(cv[i].x - pv[i].x);
+                const float dy = std::abs(cv[i].y - pv[i].y);
                 const bool uv_changed =
                     (std::abs(cv[i].u - pv[i].u) > 1e-5f || std::abs(cv[i].v - pv[i].v) > 1e-5f);
                 const float dc = std::max({std::abs(cv[i].color[0] - pv[i].color[0]),
@@ -1921,31 +1852,22 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
                         float t_min_y = static_cast<float>(surf_h);
                         float t_max_x = 0.0f;
                         float t_max_y = 0.0f;
-                        const auto acc = [&](const RenderVertex& v, bool is_curr) noexcept
+                        const auto acc = [&](const RenderVertex& v) noexcept
                         {
                             const float sx =
-                                (mirror ? (cx - v.x) : (cx + v.x)) -
-                                (drag_arena_active
-                                     ? (is_curr ? shift_x
-                                                : static_cast<float>(layered_vk_.drag_base_left))
-                                     : static_cast<float>(surf.left));
-                            const float sy =
-                                (cy + v.y) -
-                                (drag_arena_active
-                                     ? (is_curr ? shift_y
-                                                : static_cast<float>(layered_vk_.drag_base_top))
-                                     : static_cast<float>(surf.top));
+                                (mirror ? (cx - v.x) : (cx + v.x)) - static_cast<float>(surf.left);
+                            const float sy = (cy + v.y) - static_cast<float>(surf.top);
                             t_min_x = std::min(t_min_x, sx);
                             t_max_x = std::max(t_max_x, sx);
                             t_min_y = std::min(t_min_y, sy);
                             t_max_y = std::max(t_max_y, sy);
                         };
-                        acc(pv[i0], false);
-                        acc(pv[i1], false);
-                        acc(pv[i2], false);
-                        acc(cv[i0], true);
-                        acc(cv[i1], true);
-                        acc(cv[i2], true);
+                        acc(pv[i0]);
+                        acc(pv[i1]);
+                        acc(pv[i2]);
+                        acc(cv[i0]);
+                        acc(cv[i1]);
+                        acc(cv[i2]);
 
                         const int tl =
                             std::clamp(static_cast<int>(std::floor(t_min_x)) - 4, 0, surf_w);
@@ -2188,13 +2110,6 @@ nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
                                                                                      : fade_alpha);
     const bool mirror = controller_.mirror();
 
-    const bool drag_mode = layered_vk_.prepared_drag_mode && !in_crossfade;
-    const float view_ox =
-        drag_mode ? (mirror ? (cx + layered_vk_.prepared_shift_x)
-                            : (cx - layered_vk_.prepared_shift_x))
-                  : cx;
-    const float view_oy = drag_mode ? (cy - layered_vk_.prepared_shift_y) : cy;
-
     if (in_crossfade)
     {
         vk_previous_renderer_->render(
@@ -2207,7 +2122,7 @@ nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
     }
     else
     {
-        vk_renderer_->render(target, {view_ox, view_oy, 1.0f, zero_clear, char_alpha, mirror},
+        vk_renderer_->render(target, {cx, cy, 1.0f, zero_clear, char_alpha, mirror},
                              render_vk::TargetContents::Preserve);
     }
 
@@ -2218,34 +2133,8 @@ nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
                                           controller_.current_instance()->frame().indices,
                                           controller_.current_instance()->frame().commands}
                             : controller_.current_instance()->frame());
-    render_vk::ScreenRect char_bounds{};
-    if (drag_mode)
-    {
-        const auto raw_b =
-            compute_visible_char_bounds_unclamped(bounds_frame, cx, cy, char_alpha, mirror);
-        const int cw = std::max(1, layered_vk_.drag_surf_w);
-        const int ch = std::max(1, layered_vk_.drag_surf_h);
-        if (!raw_b.empty())
-        {
-            char_bounds = {
-                std::clamp(static_cast<int>(std::floor(static_cast<float>(raw_b.left) -
-                                                       layered_vk_.prepared_shift_x)),
-                           0, cw),
-                std::clamp(static_cast<int>(std::floor(static_cast<float>(raw_b.top) -
-                                                       layered_vk_.prepared_shift_y)),
-                           0, ch),
-                std::clamp(static_cast<int>(std::ceil(static_cast<float>(raw_b.right) -
-                                                      layered_vk_.prepared_shift_x)),
-                           0, cw),
-                std::clamp(static_cast<int>(std::ceil(static_cast<float>(raw_b.bottom) -
-                                                      layered_vk_.prepared_shift_y)),
-                           0, ch)};
-        }
-    }
-    else
-    {
-        char_bounds = compute_visible_char_bounds(bounds_frame, w, h, cx, cy, char_alpha, mirror);
-    }
+    render_vk::ScreenRect char_bounds =
+        compute_visible_char_bounds(bounds_frame, w, h, cx, cy, char_alpha, mirror);
     if (in_crossfade)
     {
         char_bounds = union_screen_rect(
@@ -2255,6 +2144,8 @@ nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
                                         controller_.previous_program()->mirror()));
     }
     layered_vk_.prev_screen_char_bounds = char_bounds;
+    layered_vk_.last_char_origin = controller_.origin();
+    layered_vk_.has_last_char_origin = true;
     layered_vk_.last_char_visible = true;
     layered_vk_.last_in_crossfade = in_crossfade;
     layered_vk_.last_mirror = mirror;
@@ -2267,15 +2158,6 @@ nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
         const auto verts = !layered_vk_.prepared_char_verts.empty()
                                ? layered_vk_.prepared_char_verts
                                : raw.vertices;
-        const auto to_stored = [&](const RenderVertex& v) noexcept -> RenderVertex
-        {
-            if (!drag_mode)
-                return v;
-            RenderVertex out = v;
-            out.x -= layered_vk_.prepared_raw_dx;
-            out.y -= layered_vk_.prepared_raw_dy;
-            return out;
-        };
         if (layered_vk_.prepared_used_triangle_diff &&
             layered_vk_.last_presented_vertices.size() == verts.size() &&
             layered_vk_.moved_flags_scratch.size() == verts.size())
@@ -2283,14 +2165,12 @@ nekomote_error WallpaperInstance::record_vk_char(render_vk::Target target)
             for (std::size_t vi = 0; vi < verts.size(); ++vi)
             {
                 if (layered_vk_.moved_flags_scratch[vi] != 0U)
-                    layered_vk_.last_presented_vertices[vi] = to_stored(verts[vi]);
+                    layered_vk_.last_presented_vertices[vi] = verts[vi];
             }
         }
         else
         {
-            layered_vk_.last_presented_vertices.resize(verts.size());
-            for (std::size_t vi = 0; vi < verts.size(); ++vi)
-                layered_vk_.last_presented_vertices[vi] = to_stored(verts[vi]);
+            layered_vk_.last_presented_vertices.assign(verts.begin(), verts.end());
         }
         layered_vk_.last_commands.assign(raw.commands.begin(), raw.commands.end());
         layered_vk_.last_mask_commands.assign(raw.mask_commands.begin(), raw.mask_commands.end());

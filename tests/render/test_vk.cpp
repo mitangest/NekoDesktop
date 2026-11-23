@@ -1425,10 +1425,10 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
     }
 
     // 模拟 180Hz 匀速连续水平拖拽跨越多个 60Hz 作者帧边界：
-    // 校验进入锚定紧凑透明拖拽档（Gear 2，char_drag_mode==1）：
-    // 1. 交换链保持紧凑尺寸（小于整屏画布），且锚定于 (0, 0) 全程 100% 恒定零重建；
-    // 2. char_visual_x 按精确整数步进严格单调递增（+5 px/帧），无抽动回弹；
-    // 3. 纯拖拽平移帧触发零重绘路径（char_dirty == 0 && char_offset_dirty == 1）。
+    // 校验进入固定全视口原点透明拖拽档（Gear 2，char_drag_mode==1）：
+    // 1. 交换链固定于全视口原点 (0, 0, kW, kH)，全程 100% 恒定零重建且不调用 SetOffsetX/Y（char_offset_dirty==0）；
+    // 2. 拖拽期脏矩形严格紧贴角色移动前后包围盒（小于整屏），绝不退化为全屏重绘且无重叠；
+    // 3. 光标停顿期间（仍按住左键）自动回退至精细差分并跳过静止重绘（char_dirty == 0）。
     double drag_x = 180.0;
     const double drag_y = 256.0;
     std::uint64_t ts_ms = 1000;
@@ -1437,10 +1437,7 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
             NEKOMOTE_OK);
 
     int drag_arena_frames = 0;
-    int zero_redraw_drag_frames = 0;
-    int prev_vis_x = 0;
-    bool has_drag_surf = false;
-    nekomote_vk_rect drag_surf{};
+    int tight_dirty_drag_frames = 0;
     for (int frame = 0; frame < 36; ++frame)
     {
         f.host.wait_ready();
@@ -1457,34 +1454,43 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
         REQUIRE(step_plan.char_drag_mode == 1);
         REQUIRE(step_plan.char_surface_rect.left == 0);
         REQUIRE(step_plan.char_surface_rect.top == 0);
-        if (!has_drag_surf)
+        REQUIRE(step_plan.char_surface_rect.right == kW);
+        REQUIRE(step_plan.char_surface_rect.bottom == kH);
+        REQUIRE(step_plan.char_visual_x == 0);
+        REQUIRE(step_plan.char_visual_y == 0);
+        if (frame == 0)
         {
-            drag_surf = step_plan.char_surface_rect;
-            has_drag_surf = true;
-            REQUIRE((drag_surf.right < kW || drag_surf.bottom < kH));
+            REQUIRE(step_plan.char_offset_dirty == 1);
         }
         else
         {
-            REQUIRE(step_plan.char_surface_rect.right == drag_surf.right);
-            REQUIRE(step_plan.char_surface_rect.bottom == drag_surf.bottom);
-            REQUIRE(step_plan.char_visual_x == prev_vis_x + 5);
-            REQUIRE(step_plan.char_offset_dirty == 1);
+            REQUIRE(step_plan.char_offset_dirty == 0);
+            const int dw = step_plan.char_dirty_rect.right - step_plan.char_dirty_rect.left;
+            const int dh = step_plan.char_dirty_rect.bottom - step_plan.char_dirty_rect.top;
+            if (dw < kW || dh < kH)
+                ++tight_dirty_drag_frames;
         }
-        prev_vis_x = step_plan.char_visual_x;
         ++drag_arena_frames;
-        if (step_plan.char_dirty == 0 && step_plan.char_offset_dirty == 1)
-            ++zero_redraw_drag_frames;
-        if (step_plan.char_dirty != 0)
-        {
-            verify_non_overlapping_char_rects(step_plan);
-            const auto target = f.host.begin_frame(kW, kH, false);
-            const nekomote_vk_target abi_tgt{target.commands, target.image_view, kW, kH};
-            REQUIRE(nekomote_wallpaper_record_vk_char(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
-            f.host.present();
-        }
+        REQUIRE(step_plan.char_dirty == 1);
+        verify_non_overlapping_char_rects(step_plan);
+        const auto target = f.host.begin_frame(kW, kH, false);
+        const nekomote_vk_target abi_tgt{target.commands, target.image_view, kW, kH};
+        REQUIRE(nekomote_wallpaper_record_vk_char(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
+        f.host.present();
     }
     REQUIRE(drag_arena_frames == 36);
-    REQUIRE(zero_redraw_drag_frames >= 30);
+    REQUIRE(tight_dirty_drag_frames == 35);
+
+    // 仍按住拖拽但光标静止不动：应保持 Gear 2 且不触发无效重绘与偏移更新。
+    f.host.wait_ready();
+    REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 180.0) == NEKOMOTE_OK);
+    nekomote_vk_layer_plan hold_plan{};
+    REQUIRE(nekomote_wallpaper_prepare_vk_layers(wallpaper.get(), 1.0f / 180.0f, 0, &hold_plan) ==
+            NEKOMOTE_OK);
+    REQUIRE(hold_plan.char_drag_mode == 1);
+    REQUIRE(hold_plan.char_offset_dirty == 0);
+    REQUIRE(hold_plan.char_dirty == 0);
+
     REQUIRE(nekomote_wallpaper_mouse_button(wallpaper.get(), 0, NEKOMOTE_MOUSE_RELEASE,
                                             ts_ms + 5) == NEKOMOTE_OK);
 
@@ -1509,6 +1515,163 @@ TEST_CASE("Vulkan unified single-layer incremental plan and 180Hz drag stay non-
         f.host.present();
     }
 
+    f.host.wait_ready();
+    REQUIRE(f.host.validation_errors == 0);
+}
+
+TEST_CASE("Vulkan Gear 2 drag keeps oversized half-body model unclipped and pixel-exact",
+          "[gpu][vulkan][abi][layered]")
+{
+    namespace fs = std::filesystem;
+    const fs::path fixtures = fs::path(__FILE__).parent_path().parent_path() / "fixtures";
+    REQUIRE(fs::exists(fixtures / "minimal.json"));
+
+    const fs::path tmp =
+        fs::temp_directory_path() /
+        ("nekomote-vk-oversized-drag-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct TmpCleanup
+    {
+        fs::path dir;
+        ~TmpCleanup()
+        {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{tmp};
+    REQUIRE(fs::create_directories(tmp));
+
+    auto imported =
+        asset_io::import_emote({fixtures / "minimal.json", fixtures / "minimal.resx.json", fixtures, {}});
+    REQUIRE(imported.ok);
+    auto& native = imported.asset;
+    for (auto& part : native.parts)
+        for (auto& layer : part.layers)
+            layer.inherit_mask = 0x20007fc;
+    native.base_group = "body_parts";
+    native.base_motion = "torso";
+    model::Timeline idle;
+    idle.label = "idle";
+    idle.loop_begin = 0;
+    idle.loop_end = 30;
+    idle.tracks.push_back(
+        {"move_UD",
+         {{0, 2, {model::FieldState::Value, 0.f}, {model::FieldState::Value, 0.f}},
+          {30, 0, {}, {}}}});
+    native.timelines.push_back(idle);
+    REQUIRE(asset_io::write_bundle(imported, fixtures, tmp / "model").empty());
+    {
+        std::ofstream out(tmp / "session.nks.json");
+        out << R"({"schema":"nekomote.session","version":1,"session":{"model":"synthetic","idle_timeline":"idle","talk_max":5,"interaction":{"eye":null,"regions":{"bust":null,"eye":null,"face":null,"head":null,"pant":null}},"reactions":[]}})";
+    }
+
+    Fixture f;
+    auto ctx = f.host.context();
+    nekomote_vk_device_context cctx{
+        ctx.instance,       ctx.physical_device,       ctx.device,
+        ctx.graphics_queue, ctx.graphics_queue_family, static_cast<int32_t>(ctx.color_format)};
+    using Owner = std::unique_ptr<nekomote_wallpaper, decltype(&nekomote_wallpaper_destroy)>;
+    Owner wallpaper(nekomote_wallpaper_create_vk(cctx), nekomote_wallpaper_destroy);
+    struct WaitBeforeOwner
+    {
+        player::VkHost& host;
+        ~WaitBeforeOwner()
+        {
+            host.wait_noexcept();
+        }
+    } completion{f.host};
+    REQUIRE(wallpaper);
+    constexpr int kW = 320;
+    constexpr int kH = 240;
+    REQUIRE(nekomote_wallpaper_set_no_save(wallpaper.get(), 1) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_set_seed(wallpaper.get(), 1U) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_set_transparent_background(wallpaper.get(), 1) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_set_output_size(wallpaper.get(), kW, kH) == NEKOMOTE_OK);
+    const auto model_str = (tmp / "model/model.nkm").string();
+    const auto session_str = (tmp / "session.nks.json").string();
+    REQUIRE(nekomote_wallpaper_load_model(wallpaper.get(), model_str.c_str(),
+                                          session_str.c_str()) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_fit(wallpaper.get()) == NEKOMOTE_OK);
+
+    // 放大模型至超过视口尺寸（模拟真实半身模型 raw_unclamped 高度与宽度均超出视口 kW x kH）。
+    REQUIRE(nekomote_wallpaper_pointer_enter(wallpaper.get(), 160.0, 120.0) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_mouse_scroll(wallpaper.get(), 10.0) == NEKOMOTE_OK);
+
+    // 稳态首帧刷新。
+    f.host.wait_ready();
+    REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 60.0) == NEKOMOTE_OK);
+    nekomote_vk_layer_plan init_plan{};
+    REQUIRE(nekomote_wallpaper_prepare_vk_layers(wallpaper.get(), 1.0f / 60.0f, 1, &init_plan) ==
+            NEKOMOTE_OK);
+    REQUIRE(init_plan.char_visible == 1);
+    {
+        const auto target = f.host.begin_frame(kW, kH, false);
+        const nekomote_vk_target abi_tgt{target.commands, target.image_view, kW, kH};
+        REQUIRE(nekomote_wallpaper_record_vk_bg(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
+        REQUIRE(nekomote_wallpaper_record_vk_char(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
+        f.host.present();
+    }
+
+    // 沿四个方向大幅拖拽超视口模型（向右 -> 向下（复现曾削掉头部的场景）-> 向左 -> 向上露出底部）：
+    // 校验 Gear 2 始终保持固定原点 (0, 0, kW, kH)、零重建、零 offset_dirty，且像素级与单通渲染完全一致。
+    double px = 160.0;
+    double py = 120.0;
+    std::uint64_t ts_ms = 2000;
+    REQUIRE(nekomote_wallpaper_mouse_button(wallpaper.get(), 0, NEKOMOTE_MOUSE_PRESS, ts_ms) ==
+            NEKOMOTE_OK);
+
+    const std::array<std::pair<double, double>, 4> dirs{
+        {{8.0, 0.0}, {0.0, 10.0}, {-8.0, 0.0}, {0.0, -14.0}}};
+    int step_index = 0;
+    for (const auto& [dx, dy] : dirs)
+    {
+        for (int s = 0; s < 10; ++s, ++step_index)
+        {
+            f.host.wait_ready();
+            px += dx;
+            py += dy;
+            ts_ms += 16;
+            REQUIRE(nekomote_wallpaper_pointer_move(wallpaper.get(), px, py, ts_ms) == NEKOMOTE_OK);
+            REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 60.0) == NEKOMOTE_OK);
+            nekomote_vk_layer_plan step_plan{};
+            REQUIRE(nekomote_wallpaper_prepare_vk_layers(wallpaper.get(), 1.0f / 60.0f, 0,
+                                                         &step_plan) == NEKOMOTE_OK);
+            REQUIRE(step_plan.char_visible == 1);
+            REQUIRE(step_plan.char_drag_mode == 1);
+            REQUIRE(step_plan.char_surface_rect.left == 0);
+            REQUIRE(step_plan.char_surface_rect.top == 0);
+            REQUIRE(step_plan.char_surface_rect.right == kW);
+            REQUIRE(step_plan.char_surface_rect.bottom == kH);
+            REQUIRE(step_plan.char_visual_x == 0);
+            REQUIRE(step_plan.char_visual_y == 0);
+            REQUIRE(step_plan.char_offset_dirty == (step_index == 0 ? 1 : 0));
+            REQUIRE(step_plan.char_dirty == 1);
+
+            const auto target = f.host.begin_frame(kW, kH, false);
+            const nekomote_vk_target abi_tgt{target.commands, target.image_view, kW, kH};
+            REQUIRE(nekomote_wallpaper_record_vk_bg(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
+            REQUIRE(nekomote_wallpaper_record_vk_char(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
+            f.host.present();
+        }
+
+        // 在每个方向拖拽终点，用单通基准渲染比对 Gear 2 分层渲染，证明 0 像素裁切、0 像素错位。
+        f.host.wait_ready();
+        const auto layered_img = f.host.capture(kW, kH);
+        {
+            const auto target = f.host.begin_frame(kW, kH, false);
+            REQUIRE(nekomote_wallpaper_set_vk_target(
+                        wallpaper.get(), {target.commands, target.image_view, kW, kH}) ==
+                    NEKOMOTE_OK);
+            REQUIRE(nekomote_wallpaper_render_frame(wallpaper.get()) == NEKOMOTE_OK);
+            f.host.present();
+            f.host.wait_ready();
+        }
+        const auto reference_img = f.host.capture(kW, kH);
+        require_same_picture(layered_img, reference_img);
+    }
+
+    REQUIRE(nekomote_wallpaper_mouse_button(wallpaper.get(), 0, NEKOMOTE_MOUSE_RELEASE,
+                                            ts_ms + 16) == NEKOMOTE_OK);
     f.host.wait_ready();
     REQUIRE(f.host.validation_errors == 0);
 }

@@ -4,6 +4,19 @@
 
 ---
 
+## [0.7.5] - 2026-11-23
+
+### 根治拖拽角色抽搐与半身超视口模型被裁切问题
+- **借助新上线的 DeBUG 运行日志精确定位双根因**：
+  - 全部 195/195 个 `cutoff_y` 半身 E-mote 模型（如 `vanilla/pajama`）在默认适配缩放下未裁剪几何高度均超出视口（如 `~2160 px > 1600 px`）。旧版 Gear 2 锚定紧凑拖拽档在 `ch` 被钳制到视口高度 `h` 后，仍按未裁剪中心计算 `drag_base_top = (top + bottom - ch) / 2`（实测高达 `+281` 至 `+943`），直接把角色头部及侧边推出 `output_image` 之外导致**画面被削掉一大块**；
+  - 同时因 `raw_unclamped` 始终超出 `drag_surf_h`，导致 `need_reanchor` 在 **100% 拖拽帧持续触发**：宽度未跨 64px 档时在已绑定交换链上原地同时修改内部像素偏移（DXGI Flip 队列）与 `SetOffsetX/Y`（DComp 提交队列）引发跨通道**剧烈抽搐**，物理摆动跨越 64px 边界时更造成 29 秒内 39 次交换链抖动重建。
+- **拖拽档（Gear 2）架构加固为“固定全视口原点 `(0, 0)` 透明增量脏区 + 全局禁止已绑定交换链平移”**：
+  - `WallpaperInstance::prepare_vk_layers` / `record_vk_char`：Gear 2 固定使用 `{0, 0, w, h}` 透明 `PREMULTIPLIED` 交换链且原点恒为 `(0, 0)`，零重锚定、零拖拽中交换链重建、零 `SetOffsetX/Y` / `Commit()`；刚体原点移动时走 O(1) 前后包围盒并集脏区快路径（实测 `2560×1600` 下 `vanilla/pajama` 平均脏区仅 `47.9%`），光标停顿与松手余震期自动恢复精细 `32×32` 瓦片差分，松手 `350 ms` 后无闪烁原子收缩回紧凑 `IGNORE` 稳态档（Gear 1）。
+  - `DCompVkPresenter`：在 `ensure_char_swapchain_and_slots` 与 `present_thread_main` 层面强制执行“已绑定交换链终生永不二次调用 `SetOffsetX/Y`”硬不变量；并同步修复透明角色档期间动态背景切换更新 `output_image` 后未标记全屏透明清理的潜在串色缺陷。
+  - **完整验证**：新增超视口半身模型四方向拖拽逐像素基准对比测试（`nekomote_vk_tests` 22 用例 / 2,260 断言全过），并在真实 `vanilla/pajama` (`2560×1600` AMD 610M) 四向大幅拖拽下验证 `diff_px=0 / max_diff=0`（0 像素裁切、0 次重锚定、0 次多余偏移提交），双显卡 Khronos Vulkan 1.4 同步验证 `errors=0 warnings=0`。
+
+---
+
 ## [0.7.4] - 2026-11-23
 
 ### 控件设置新增 DeBUG 运行日志开关与统一外置资源中文名配置

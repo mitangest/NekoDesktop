@@ -734,9 +734,11 @@ struct DCompVkPresenter::Impl
                     }
                 }
 
-                // 2. 双档角色翻转交换链更新与拖拽期纯整数偏移提交：
-                //    - 稳态档 (Gear 1): 紧凑不透明 IGNORE 底图内联，终生仅在首帧绑定时设置一次整数偏移，之后永不调用 SetOffsetX/Y；
-                //    - 拖拽档 (Gear 2): 锚定紧凑透明 PREMULTIPLIED 交换链，允许纯整数 SetOffsetX/Y，纯平移帧 0 重绘 0 拷贝。
+                // 2. 双档角色翻转交换链原子更新（稳态档 Gear 1 <-> 拖拽档 Gear 2）：
+                //    - 稳态档 (Gear 1): 紧凑 64px 整数对齐不透明 IGNORE 底图内联；
+                //    - 拖拽档 (Gear 2): 固定全视口原点 (0, 0) 透明 PREMULTIPLIED 增量脏区；
+                //    - 全局铁律：任一已绑定交换链终生永不调用 SetOffsetX/Y，所有位置与内容切换仅在首帧 Present(0,0) 后
+                //      经同一 DComp Commit 事务原子生效，彻底消除 DXGI/DComp 跨队列抽搐与边缘裁切。
                 if (frame_rc == 0 && char_visual)
                 {
                     if (job.has_char && !job.char_visible)
@@ -903,22 +905,7 @@ struct DCompVkPresenter::Impl
                                     char_visual_attached = true;
                                     need_dcomp_commit = true;
                                 }
-                                else if (job.has_char_offset && char_swap_drag_mode)
-                                {
-                                    (void)char_visual->SetOffsetX(
-                                        static_cast<float>(job.char_visual_x));
-                                    (void)char_visual->SetOffsetY(
-                                        static_cast<float>(job.char_visual_y));
-                                    need_dcomp_commit = true;
-                                }
                             }
-                        }
-                        else if (job.has_char_offset && char_visual_attached && char_swap_drag_mode)
-                        {
-                            // 拖拽档纯平移帧：零 Vulkan 绘制、零 D3D11 拷贝、零 Present，仅整数更新视觉偏移。
-                            (void)char_visual->SetOffsetX(static_cast<float>(job.char_visual_x));
-                            (void)char_visual->SetOffsetY(static_cast<float>(job.char_visual_y));
-                            need_dcomp_commit = true;
                         }
                     }
                 }
@@ -1566,10 +1553,8 @@ struct DCompVkPresenter::Impl
     bool ensure_char_swapchain_and_slots(int cw, int ch, int vis_x, int vis_y,
                                          bool drag_mode) noexcept
     {
-        const bool same_pos_or_drag =
-            drag_mode ? char_swap_drag_mode
-                      : (!char_swap_drag_mode && vis_x == char_swap_left && vis_y == char_swap_top);
-        if (cw == char_swap_w && ch == char_swap_h && same_pos_or_drag &&
+        if (cw == char_swap_w && ch == char_swap_h && vis_x == char_swap_left &&
+            vis_y == char_swap_top && drag_mode == char_swap_drag_mode &&
             opaque_char_backdrop == char_swap_opaque && char_swapchain != nullptr &&
             char_slots[0].vk_image != VK_NULL_HANDLE)
         {
@@ -2391,7 +2376,12 @@ void DCompVkPresenter::record_bg_blit() noexcept
     record_barrier(p.commands, p.output_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     p.output_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    p.output_dirty_by_ui_rc = {};
+    // 若当前处于透明角色层（Gear 2 拖拽档或无背景模式），背景绘制向共享 output_image 写入了不透明壁纸像素，
+    // 需标记全屏待清理，确保随后 record_prepare_char_backdrop 将 output_image 完整还原为透明底色。
+    p.output_dirty_by_ui_rc =
+        p.opaque_char_backdrop
+            ? RECT{0, 0, 0, 0}
+            : RECT{0, 0, static_cast<LONG>(p.output_w), static_cast<LONG>(p.output_h)};
     p.frame_used_bg_slot = true;
 }
 
