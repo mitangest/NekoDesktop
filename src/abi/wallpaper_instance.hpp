@@ -38,6 +38,8 @@ struct WallpaperPanelState
     ui::IconState icon{};
     ui::SidebarState sidebar{};
     int fps_limit{60};
+    int min_fps{application::WallpaperConfig::kDefaultMinFps};
+    bool min_fps_dragging{false};
     bool locked{false};
     bool muted{false};
     float volume{0.5f};
@@ -120,6 +122,7 @@ class WallpaperInstance
     bool ui_open() const;
     bool debug_log() const noexcept;
     int fps_limit() const;
+    int min_fps() const noexcept;
     float fade_alpha() const;
     nekomote_hit_kind hit_test(double x, double y) const;
 

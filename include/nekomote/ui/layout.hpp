@@ -66,6 +66,9 @@ class Context
     // Title and percentage are displayed at top-left (e.g. "音量：50%"), slider track below.
     bool slider_row(const char* label, float& value, bool& dragging, float x, float y, float w,
                     float h, const Style& style);
+    // 整数区间滑块（如“最低帧率：45 FPS”），返回数值是否发生变化。
+    bool int_slider_row(const char* label, const char* unit, int& value, int min_val, int max_val,
+                        bool& dragging, float x, float y, float w, float h, const Style& style);
     bool reset_button(const char* label, float x, float y, float w, float h, const Style& style);
     // 绘制独立宿主专用的退出操作行；top_divider 为真时在顶部绘制分隔线。
     bool exit_button(const char* label, bool top_divider, float x, float y, float w, float h,

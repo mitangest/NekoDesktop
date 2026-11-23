@@ -649,6 +649,8 @@ extern "C"
     /* Returns the configured frame limit (0 means unlimited), or -1 for an
      * invalid wallpaper handle. Query on the wallpaper evaluation thread. */
     int nekomote_wallpaper_fps_limit(const nekomote_wallpaper* wp);
+    /* 返回用户在设置面板配置的自适应最低帧率（15..120，默认 45），非法句柄返回 -1。 */
+    int nekomote_wallpaper_min_fps(const nekomote_wallpaper* wp);
 
     typedef int32_t nekomote_hit_kind;
     enum

@@ -98,6 +98,7 @@ static void test_null_safety(void)
 
     TEST("null: wallpaper_fps_limit(NULL)");
     CHECK(nekomote_wallpaper_fps_limit(NULL) == -1, "should reject NULL");
+    CHECK(nekomote_wallpaper_min_fps(NULL) == -1, "min_fps should reject NULL");
     PASS();
 
     TEST("null: wallpaper_needs_render(NULL)");

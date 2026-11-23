@@ -25,9 +25,8 @@ constexpr const char* kPanelFooterLabel = "NekoDesktop · mitang";
 // 固定简体中文界面文案。
 constexpr const char* kBackgroundDrawer = "背景选择";
 constexpr const char* kSettingsDrawer = "设置";
-constexpr const char* kFpsSection = "帧率限制";
-constexpr const char* kUnlimited = "无上限";
-constexpr const char* kRecommended = "推荐";
+constexpr const char* kAdaptiveFpsSection = "自适应帧率";
+constexpr const char* kMinFpsLabel = "最低帧率";
 constexpr const char* kCharacterSection = "角色";
 constexpr const char* kLockTransform = "锁定人物位置与大小";
 constexpr const char* kMute = "关闭声音";
@@ -47,14 +46,6 @@ constexpr const char* kDefaultBadge = "默认";
 constexpr const char* kDebugSection = "调试";
 constexpr const char* kEnableDebug = "开启 DeBUG 日志";
 constexpr const char* kExitApp = "退出程序";
-
-struct FpsOption
-{
-    int fps;
-    const char* label;
-};
-constexpr FpsOption kFpsOptions[] = {{0, ""},          {30, "30 FPS"},   {60, "60 FPS"},
-                                     {120, "120 FPS"}, {180, "180 FPS"}, {240, "240 FPS"}};
 } // namespace
 
 bool prepare_menu_text(FontMetrics& font, const application::AssetCatalog& catalog,
@@ -72,15 +63,15 @@ bool prepare_menu_text(FontMetrics& font, const application::AssetCatalog& catal
         text += value;
         text += ' ';
     };
-    for (const auto& option : kFpsOptions)
-        append(option.label);
-    for (const auto* label : {kBackgroundDrawer, kSettingsDrawer, kFpsSection,    kUnlimited,
-                              kRecommended,      kCharacterSection, kLockTransform, kMute,
-                              kVolume,           kResetPosition,   kStaticBg,      kDynamicBg,
-                              kFpsDisplay,       kEnableFps,       kFpsPosition,   kCorners[0],
-                              kCorners[1],       kCorners[2],      kCorners[3],    kOutputSection,
-                              kPrimaryBadge,     kGpuSection,      kAutoGpu,       kDefaultBadge,
-                              kDebugSection,     kEnableDebug,     kExitApp})
+    for (const auto* label : {kBackgroundDrawer,   kSettingsDrawer,   kAdaptiveFpsSection,
+                              kMinFpsLabel,        "FPS",             kCharacterSection,
+                              kLockTransform,      kMute,             kVolume,
+                              kResetPosition,      kStaticBg,         kDynamicBg,
+                              kFpsDisplay,         kEnableFps,        kFpsPosition,
+                              kCorners[0],         kCorners[1],       kCorners[2],
+                              kCorners[3],         kOutputSection,    kPrimaryBadge,
+                              kGpuSection,         kAutoGpu,          kDefaultBadge,
+                              kDebugSection,       kEnableDebug,      kExitApp})
         append(label);
     for (const auto& item : outputs)
     {
@@ -111,7 +102,10 @@ void build_sidebar(Context& ctx, Painter& painter, const application::AssetCatal
     auto& sidebar = menu.sidebar;
     const int settings_drawer_index = static_cast<int>(catalog.character_groups.size()) + 1;
     if (!sidebar.open || sidebar.expanded_drawer != settings_drawer_index)
+    {
         menu.volume_dragging = false;
+        menu.min_fps_dragging = false;
+    }
     if (sidebar.animation <= 0.001f)
         return;
 
@@ -162,8 +156,7 @@ void build_sidebar(Context& ctx, Painter& painter, const application::AssetCatal
         content_scrollable_h += kSectionHeaderHeight + kSwitchRowHeight;
         if (controller.config().show_fps)
             content_scrollable_h += kSectionHeaderHeight + 4.0f * kRadioRowHeight;
-        content_scrollable_h +=
-            kSectionHeaderHeight + static_cast<float>(std::size(kFpsOptions)) * kRadioRowHeight;
+        content_scrollable_h += kSectionHeaderHeight + kSliderRowHeight;
         content_scrollable_h +=
             kSectionHeaderHeight + 2.0f * kSwitchRowHeight + kSwitchRowHeight + kSliderRowHeight;
         content_scrollable_h += kSectionHeaderHeight + kSwitchRowHeight;
@@ -214,6 +207,7 @@ void build_sidebar(Context& ctx, Painter& painter, const application::AssetCatal
     if (clip_h <= 0.0f)
     {
         menu.volume_dragging = false;
+        menu.min_fps_dragging = false;
         painter.set_global_alpha(1.0f);
         return;
     }
@@ -375,27 +369,27 @@ void build_sidebar(Context& ctx, Painter& painter, const application::AssetCatal
         }
 
         if (is_row_visible(curr_y, kSectionHeaderHeight))
-            ctx.section_header(kFpsSection, sidebar_x, curr_y, sidebar.width, kSectionHeaderHeight,
-                               style);
+            ctx.section_header(kAdaptiveFpsSection, sidebar_x, curr_y, sidebar.width,
+                               kSectionHeaderHeight, style);
         curr_y += kSectionHeaderHeight;
-        for (const auto& opt : kFpsOptions)
+        if (is_row_visible(curr_y, kSliderRowHeight))
         {
-            if (is_row_visible(curr_y, kRadioRowHeight))
+            if (ctx.int_slider_row(kMinFpsLabel, "FPS", menu.min_fps,
+                                   application::WallpaperConfig::kMinConfigurableMinFps,
+                                   application::WallpaperConfig::kMaxConfigurableMinFps,
+                                   menu.min_fps_dragging, sidebar_x, curr_y, sidebar.width,
+                                   kSliderRowHeight, style))
             {
-                const bool selected = (menu.fps_limit == opt.fps);
-                const auto* label = opt.fps == 0 ? kUnlimited : opt.label;
-                const auto* badge = opt.fps == 0 ? "∞" : (opt.fps == 60 ? kRecommended : "");
-                if (ctx.radio_row(label, badge, selected, sidebar_x, curr_y, sidebar.width,
-                                  kRadioRowHeight, style))
-                {
-                    menu.fps_limit = opt.fps;
-                    controller.config().fps = opt.fps;
-                    if (!controller.no_save())
-                        controller.save_config(controller.config_path());
-                }
+                controller.config().min_fps = menu.min_fps;
+                if (!controller.no_save())
+                    controller.save_config(controller.config_path());
             }
-            curr_y += kRadioRowHeight;
         }
+        else
+        {
+            menu.min_fps_dragging = false;
+        }
+        curr_y += kSliderRowHeight;
 
         if (is_row_visible(curr_y, kSectionHeaderHeight))
             ctx.section_header(kFpsDisplay, sidebar_x, curr_y, sidebar.width, kSectionHeaderHeight,

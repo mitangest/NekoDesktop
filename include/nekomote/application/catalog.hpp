@@ -100,12 +100,17 @@ enum class FpsPosition
 
 struct WallpaperConfig
 {
+    static constexpr int kMinConfigurableMinFps = 15;
+    static constexpr int kMaxConfigurableMinFps = 120;
+    static constexpr int kDefaultMinFps = 45;
+
     std::string character;
     std::string background;
     float scale{1};
     float origin_x{0};
     float origin_y{400};
     int fps{60};
+    int min_fps{kDefaultMinFps};
     bool show_fps{false};
     FpsPosition fps_position{FpsPosition::TopLeft};
     bool mute{false};

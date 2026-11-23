@@ -32,7 +32,7 @@
   "version": 1,
   "character": "chocola/maid",
   "background": "bakery_front",
-  "fps": 60,
+  "min_fps": 45,
   "fit": true,
   "show_fps": false,
   "background_fade_seconds": 0.4,
@@ -60,7 +60,7 @@
 | `version` | `int` | 配置文件版本号（固定为 `1`） |
 | `character` | `string` | 当前选中角色路径（`<分组ID>/<变体ID>`） |
 | `background` | `string` | 当前选中背景 ID（空字符串 `""` 表示无背景） |
-| `fps` | `int` | 目标帧率上限（`30` / `60` / `120`，`0` 表示不限制帧率） |
+| `min_fps` | `int` | 自适应帧率下限（`15 ~ 120`，默认 `45`；日常低负载时自动对齐目标屏幕物理刷新率如 `180 Hz`，拖拽外部窗口或高 GPU 负载时平滑降帧至该下限并保留视线跟随） |
 | `fit` | `bool` | 切换角色时是否自动按屏幕尺寸适配缩放 |
 | `show_fps` | `bool` | 是否在屏幕左上角显示实时 FPS 监测浮层 |
 | `volume` / `mute` | `float` / `bool` | 语音音量（`0.0 ~ 1.0`）与静音开关 |

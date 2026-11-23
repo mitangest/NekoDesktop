@@ -551,15 +551,17 @@ struct Surface
     const ui::IconState* ui_icon{nullptr};
     const ui::SidebarState* ui_sidebar{nullptr};
     bool volume_dragging{false};
+    bool min_fps_dragging{false};
     bool captures_mouse() const noexcept
     {
         return ui_context && ui_icon && ui_sidebar &&
                (ui_context->eval_captures_mouse(*ui_icon, *ui_sidebar) ||
-                (volume_dragging && ui_context->mouse_down()));
+                ((volume_dragging || min_fps_dragging) && ui_context->mouse_down()));
     }
     void cancel_volume_drag() noexcept
     {
         volume_dragging = false;
+        min_fps_dragging = false;
         if (ui_context)
             ui_context->cancel_pointer_input();
     }
@@ -1411,16 +1413,20 @@ int run(int argc, char** argv)
                 ui_context.mouse_in_rect(ui_sidebar.x, ui_sidebar.y, ui_sidebar.width,
                                          ui_sidebar.height);
             if (!ui_sidebar.open)
+            {
                 surface.volume_dragging = false;
+                surface.min_fps_dragging = false;
+            }
             ui_context.set_captures_mouse(mouse_over_icon || mouse_over_sidebar ||
                                           ui_icon.dragging || ui_sidebar.dragging ||
-                                          surface.volume_dragging);
+                                          surface.volume_dragging || surface.min_fps_dragging);
 
             if (ui_sidebar.animation > 0.001f)
             {
                 ui::MenuState menu;
                 menu.sidebar = ui_sidebar;
-                menu.fps_limit = current_fps_limit;
+                menu.min_fps = controller.config().min_fps;
+                menu.min_fps_dragging = surface.min_fps_dragging;
                 menu.locked = surface.locked;
                 menu.muted = o.mute;
                 const float previous_volume = controller.config().volume;
@@ -1429,7 +1435,7 @@ int run(int argc, char** argv)
                 if (auto* p = ui_renderer.painter())
                     ui::build_sidebar(ui_context, *p, controller.catalog(), controller, menu, h);
                 ui_sidebar = menu.sidebar;
-                current_fps_limit = menu.fps_limit;
+                surface.min_fps_dragging = menu.min_fps_dragging;
                 surface.locked = menu.locked;
                 surface.volume_dragging = menu.volume_dragging;
                 const bool muted_changed = o.mute != menu.muted;

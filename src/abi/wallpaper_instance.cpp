@@ -149,6 +149,8 @@ nekomote_error WallpaperInstance::set_assets_dir(const std::filesystem::path& di
             config.mute ? application::AudioMode::Disabled : application::AudioMode::Device;
     }
     panel_.fps_limit = config.fps;
+    panel_.min_fps = config.min_fps;
+    panel_.min_fps_dragging = false;
     panel_.locked = config.lock_transform;
     panel_.icon = {};
     panel_.sidebar = {};
@@ -257,6 +259,7 @@ nekomote_error WallpaperInstance::set_paused(bool paused)
     {
         primary_button_down_ = false;
         panel_.volume_dragging = false;
+        panel_.min_fps_dragging = false;
         ui_context_.cancel_pointer_input();
         flush_deferred_config_save();
     }
@@ -274,6 +277,7 @@ nekomote_error WallpaperInstance::set_output_available(bool available)
     {
         primary_button_down_ = false;
         panel_.volume_dragging = false;
+        panel_.min_fps_dragging = false;
         ui_context_.cancel_pointer_input();
         flush_deferred_config_save();
     }
@@ -289,7 +293,10 @@ nekomote_error WallpaperInstance::set_output_available(bool available)
 nekomote_error WallpaperInstance::set_ui_open(bool open)
 {
     if (!open)
+    {
         panel_.volume_dragging = false;
+        panel_.min_fps_dragging = false;
+    }
     if (panel_.sidebar.open != open)
     {
         panel_.sidebar.open = open;
@@ -755,7 +762,7 @@ nekomote_error WallpaperInstance::advance(double dt)
         audio_device_->set_volume(panel_.muted ? 0.0f : panel_.volume);
     controller_.set_audio_level(audio_device_ ? audio_device_->snapshot().rms : 0.0f);
     controller_.advance(dt);
-    if (deferred_config_save_ && !panel_.volume_dragging &&
+    if (deferred_config_save_ && !panel_.volume_dragging && !panel_.min_fps_dragging &&
         std::chrono::steady_clock::now() >= deferred_save_deadline_)
     {
         flush_deferred_config_save();
@@ -797,10 +804,9 @@ nekomote_error WallpaperInstance::check_session()
 RenderFrame WallpaperInstance::interpolate_character_frame(
     const application::SessionInstance* inst, RenderFrame raw)
 {
-    const int fps = controller_.config().fps;
-    const bool high_fps_live = !paused_ && !minimized_ && !output_unavailable_ &&
-                               controller_cfg_.seed == 0 && (fps == 0 || fps > 60);
-    if (!inst || !high_fps_live || raw.vertices.empty())
+    const bool smooth_live =
+        !paused_ && !minimized_ && !output_unavailable_ && controller_cfg_.seed == 0;
+    if (!inst || !smooth_live || raw.vertices.empty())
     {
         subtick_.reset();
         return raw;
@@ -2221,7 +2227,7 @@ bool WallpaperInstance::ui_captures_mouse()
           ui_context_.mouse_in_rect(panel_.sidebar.x, panel_.sidebar.y, panel_.sidebar.width,
                                     panel_.sidebar.height)) ||
          panel_.icon.dragging || panel_.sidebar.dragging ||
-         (panel_.volume_dragging && ui_context_.mouse_down()));
+         ((panel_.volume_dragging || panel_.min_fps_dragging) && ui_context_.mouse_down()));
     ui_context_.set_captures_mouse(captured);
     return captured;
 }
@@ -2231,7 +2237,10 @@ void WallpaperInstance::draw_ui(float dt)
     if (!panel_.ui_ready)
         return;
     if (!panel_.sidebar.open)
+    {
         panel_.volume_dragging = false;
+        panel_.min_fps_dragging = false;
+    }
     ui_context_.begin_frame();
 #if defined(NEKOMOTE_HAS_VULKAN)
     if (backend_ == WallpaperBackend::Vulkan)
@@ -2256,12 +2265,14 @@ void WallpaperInstance::draw_ui(float dt)
         ui_context_.mouse_in_rect(panel_.sidebar.x, panel_.sidebar.y, panel_.sidebar.width,
                                   panel_.sidebar.height);
     ui_context_.set_captures_mouse(mouse_over_icon || mouse_over_sidebar || panel_.icon.dragging ||
-                                   panel_.sidebar.dragging || panel_.volume_dragging);
+                                   panel_.sidebar.dragging || panel_.volume_dragging ||
+                                   panel_.min_fps_dragging);
     if (panel_.sidebar.animation > 0.001f)
     {
         ui::MenuState menu;
         menu.sidebar = panel_.sidebar;
-        menu.fps_limit = panel_.fps_limit;
+        menu.min_fps = panel_.min_fps;
+        menu.min_fps_dragging = panel_.min_fps_dragging;
         menu.locked = panel_.locked;
         menu.muted = panel_.muted;
         menu.volume = panel_.volume;
@@ -2272,10 +2283,11 @@ void WallpaperInstance::draw_ui(float dt)
         menu.show_auto_gpu = show_auto_gpu_;
         menu.active_gpu = active_host_gpu_;
         menu.can_exit = can_exit_;
-        const bool was_vol_dragging = panel_.volume_dragging;
+        const bool was_slider_dragging = panel_.volume_dragging || panel_.min_fps_dragging;
         const float prev_cfg_vol = controller_.config().volume;
+        const int prev_cfg_min_fps = controller_.config().min_fps;
         const bool suppress_drag_save =
-            was_vol_dragging && !controller_.no_save() && !controller_.config_path().empty();
+            was_slider_dragging && !controller_.no_save() && !controller_.config_path().empty();
         if (suppress_drag_save)
             controller_.set_no_save(true);
         if (auto* p = painter())
@@ -2295,7 +2307,8 @@ void WallpaperInstance::draw_ui(float dt)
         if (suppress_drag_save)
         {
             controller_.set_no_save(false);
-            if (std::abs(controller_.config().volume - prev_cfg_vol) > 0.0001f)
+            if (std::abs(controller_.config().volume - prev_cfg_vol) > 0.0001f ||
+                controller_.config().min_fps != prev_cfg_min_fps)
             {
                 deferred_config_save_ = true;
                 deferred_save_deadline_ =
@@ -2303,7 +2316,8 @@ void WallpaperInstance::draw_ui(float dt)
             }
         }
         panel_.sidebar = menu.sidebar;
-        panel_.fps_limit = menu.fps_limit;
+        panel_.min_fps = menu.min_fps;
+        panel_.min_fps_dragging = menu.min_fps_dragging;
         panel_.locked = menu.locked;
         if (menu.exit_requested)
             exit_requested_ = true;
@@ -2330,7 +2344,7 @@ void WallpaperInstance::draw_ui(float dt)
         const bool volume_changed = std::abs(panel_.volume - menu.volume) > 0.0001f;
         panel_.volume = menu.volume;
         panel_.volume_dragging = menu.volume_dragging;
-        if (was_vol_dragging && !panel_.volume_dragging)
+        if (was_slider_dragging && !panel_.volume_dragging && !panel_.min_fps_dragging)
             flush_deferred_config_save();
         if (muted_changed)
             set_muted(panel_.muted);
@@ -2360,7 +2374,10 @@ nekomote_error WallpaperInstance::pointer_move(double x, double y,
         last_pointer_x_ = x;
         last_pointer_y_ = y;
         has_last_pointer_ = true;
-        note_user_interaction();
+        // 仅在按住左键或正在拖拽角色时收紧亚像素门控；日常桌面/外部窗口被动目光跟随保持 0.50px 门控，
+        // 兼顾高刷顺滑眼动跟踪与静止躯干零重绘低占用。
+        if (primary_button_down_ || controller_.is_dragging())
+            note_user_interaction();
     }
     const float px = static_cast<float>(x);
     const float py = static_cast<float>(y);
@@ -2395,6 +2412,7 @@ nekomote_error WallpaperInstance::pointer_leave()
 {
     primary_button_down_ = false;
     panel_.volume_dragging = false;
+    panel_.min_fps_dragging = false;
     if (!initialized_)
         return NEKOMOTE_OK;
     presentation_dirty_ = true;
@@ -2644,6 +2662,13 @@ int WallpaperInstance::fps_limit() const
     return controller_.config().fps;
 }
 
+int WallpaperInstance::min_fps() const noexcept
+{
+    return std::clamp(controller_.config().min_fps,
+                      application::WallpaperConfig::kMinConfigurableMinFps,
+                      application::WallpaperConfig::kMaxConfigurableMinFps);
+}
+
 float WallpaperInstance::fade_alpha() const
 {
     return controller_.fade_alpha();
@@ -2664,6 +2689,7 @@ nekomote_hit_kind WallpaperInstance::hit_test(double x, double y) const
     {
         const float eff_h = std::max(panel_.sidebar.height, 44.0f);
         if (panel_.icon.dragging || panel_.sidebar.dragging || panel_.volume_dragging ||
+            panel_.min_fps_dragging ||
             in_rect(panel_.icon.x, panel_.icon.y, panel_.icon.size, panel_.icon.size, px, py) ||
             (panel_.sidebar.animation > 0.05f &&
              in_rect(panel_.sidebar.x, panel_.sidebar.y, panel_.sidebar.width, eff_h, px, py)))

@@ -362,15 +362,18 @@ TEST_CASE("Sidebar renders Simplified Chinese strings and omits language switche
     fixture.click_drawer(settings_drawer);
     REQUIRE(fixture.painter.contains("背景选择"));
     REQUIRE(fixture.painter.contains("设置"));
-    REQUIRE(fixture.painter.contains("帧率限制"));
-    REQUIRE(fixture.painter.contains("无上限"));
-    REQUIRE(fixture.painter.contains("推荐"));
+    REQUIRE(fixture.painter.contains("自适应帧率"));
+    REQUIRE(fixture.painter.contains("最低帧率：45 FPS"));
     REQUIRE(fixture.painter.contains("角色"));
     REQUIRE(fixture.painter.contains("关闭声音"));
     REQUIRE(fixture.painter.contains("音量：50%"));
     REQUIRE(fixture.painter.contains("重设角色位置"));
 
-    // 验证语言切换菜单与外语选项均已移除
+    // 验证旧固定帧率选项与多语言切换菜单均已移除
+    REQUIRE_FALSE(fixture.painter.contains("帧率限制"));
+    REQUIRE_FALSE(fixture.painter.contains("无上限"));
+    REQUIRE_FALSE(fixture.painter.contains("30 FPS"));
+    REQUIRE_FALSE(fixture.painter.contains("60 FPS"));
     REQUIRE_FALSE(fixture.painter.contains("语言"));
     REQUIRE_FALSE(fixture.painter.contains("Language"));
     REQUIRE_FALSE(fixture.painter.contains("English"));
@@ -779,4 +782,58 @@ TEST_CASE("Settings drawer renders and persists DeBUG logging toggle", "[ui_menu
     fixture.render();
     REQUIRE_FALSE(fixture.controller.config().debug_log);
     REQUIRE_FALSE(nekomote::application::WallpaperConfig::load(path).debug_log);
+}
+
+TEST_CASE("Minimum FPS slider defaults to 45 FPS, clamps to 15..120, and persists",
+          "[ui_menu][config][fps]")
+{
+    MenuFixture fixture;
+    fixture.painter.vh = 2400;
+    const auto path = fixture.root / "panel.json";
+    fixture.controller.load_config(path);
+    REQUIRE(fixture.menu.min_fps == 45);
+    REQUIRE(fixture.controller.config().min_fps == 45);
+
+    fixture.click_drawer(2);
+    const auto* min_label = fixture.painter.find("最低帧率：45 FPS");
+    REQUIRE(min_label != nullptr);
+    const float track_x = min_label->x;
+    const float track_y = min_label->y + 27.0f;
+    const float track_w = fixture.menu.sidebar.width - 60.0f;
+
+    // 拖至最左端 -> 15 FPS
+    fixture.ctx.mouse_move(track_x - 20.0f, track_y);
+    fixture.ctx.mouse_button(0, 1);
+    fixture.render();
+    REQUIRE(fixture.menu.min_fps_dragging);
+    REQUIRE(fixture.menu.min_fps == 15);
+    REQUIRE(fixture.controller.config().min_fps == 15);
+    REQUIRE(fixture.painter.contains("最低帧率：15 FPS"));
+
+    // 拖至最右端 -> 120 FPS
+    fixture.ctx.mouse_move(track_x + track_w + 20.0f, track_y);
+    fixture.render();
+    REQUIRE(fixture.menu.min_fps == 120);
+    REQUIRE(fixture.controller.config().min_fps == 120);
+    REQUIRE(fixture.painter.contains("最低帧率：120 FPS"));
+
+    // 拖至中点 (15 + round(0.5 * 105) = 68 FPS) 并松开
+    fixture.ctx.mouse_move(track_x + track_w * 0.5f, track_y);
+    fixture.ctx.mouse_button(0, 0);
+    fixture.render();
+    REQUIRE_FALSE(fixture.menu.min_fps_dragging);
+    REQUIRE(fixture.menu.min_fps == 68);
+    REQUIRE(nekomote::application::WallpaperConfig::load(path).min_fps == 68);
+
+    // 校验非法区间 min_fps 被配置解析严格拒绝
+    {
+        std::ofstream bad(path);
+        bad << R"({"version":1,"min_fps":14})";
+    }
+    REQUIRE_THROWS_AS(nekomote::application::WallpaperConfig::load(path), std::invalid_argument);
+    {
+        std::ofstream bad(path);
+        bad << R"({"version":1,"min_fps":121})";
+    }
+    REQUIRE_THROWS_AS(nekomote::application::WallpaperConfig::load(path), std::invalid_argument);
 }

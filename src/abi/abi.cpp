@@ -2018,6 +2018,11 @@ extern "C"
         return (wp && wp->instance) ? wp->instance->fps_limit() : -1;
     }
 
+    int nekomote_wallpaper_min_fps(const nekomote_wallpaper* wp)
+    {
+        return (wp && wp->instance) ? wp->instance->min_fps() : -1;
+    }
+
     nekomote_hit_kind nekomote_wallpaper_hit_test(const nekomote_wallpaper* wp, double x, double y)
     {
         return (wp && wp->instance) ? wp->instance->hit_test(x, y) : NEKOMOTE_HIT_NONE;

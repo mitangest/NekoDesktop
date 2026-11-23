@@ -14,6 +14,11 @@
 #include <dwmapi.h>
 #include <GL/gl.h>
 #include <mmsystem.h>
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+#include <pdh.h>
+#include <pdhmsg.h>
+#pragma GCC diagnostic pop
 #include <psapi.h>
 #include <shellapi.h>
 #include "debug_log.hpp"
@@ -1308,6 +1313,263 @@ class InputShieldWorker
     std::vector<InputShieldEvent> events_;
 };
 
+// 轻量后台显卡负载采样线程：按 250ms 低频轮询系统级 WDDM 3D 引擎占用率，按物理适配器引擎哈希聚合峰值，
+// 渲染主线程仅原子读取最新百分比（0 系统调用阻塞）；壁纸遮挡或暂停期间完全休眠零开销。
+class GpuLoadSampler
+{
+  public:
+    GpuLoadSampler() = default;
+    ~GpuLoadSampler()
+    {
+        shutdown();
+    }
+    GpuLoadSampler(const GpuLoadSampler&) = delete;
+    GpuLoadSampler& operator=(const GpuLoadSampler&) = delete;
+
+    void start()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (started_)
+            return;
+        stopping_ = false;
+        active_ = true;
+        started_ = true;
+        worker_ = std::thread(&GpuLoadSampler::thread_main, this);
+    }
+
+    void set_active(bool active) noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!started_ || stopping_ || active_ == active)
+                return;
+            active_ = active;
+            if (!active)
+                max_gpu_pct_.store(0.0f, std::memory_order_relaxed);
+        }
+        cv_.notify_one();
+    }
+
+    void shutdown() noexcept
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!started_)
+                return;
+            stopping_ = true;
+        }
+        cv_.notify_one();
+        if (worker_.joinable())
+            worker_.join();
+        started_ = false;
+    }
+
+    float max_gpu_percent() const noexcept
+    {
+        return max_gpu_pct_.load(std::memory_order_relaxed);
+    }
+
+  private:
+    static std::uint64_t hash_engine_key(const wchar_t* name) noexcept
+    {
+        if (!name)
+            return 0;
+        const wchar_t* start = std::wcsstr(name, L"luid_");
+        if (!start)
+            start = name;
+        const wchar_t* end = std::wcsstr(start, L"_engtype");
+        if (!end)
+            end = start + std::wcslen(start);
+        std::uint64_t h = 14695981039346656037ULL;
+        for (const wchar_t* p = start; p < end; ++p)
+        {
+            wchar_t ch = *p;
+            if (ch >= L'A' && ch <= L'Z')
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            h ^= static_cast<std::uint64_t>(ch);
+            h *= 1099511628211ULL;
+        }
+        return h == 0 ? 1ULL : h;
+    }
+
+    void thread_main() noexcept
+    {
+        (void)::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        if (HMODULE k32 = ::GetModuleHandleW(L"kernel32.dll"))
+        {
+            struct PowerThrottlingState
+            {
+                ULONG version;
+                ULONG control_mask;
+                ULONG state_mask;
+            };
+            using PfnSetThreadInfo = BOOL(WINAPI*)(HANDLE, int, void*, DWORD);
+            if (FARPROC raw = ::GetProcAddress(k32, "SetThreadInformation"))
+            {
+                PfnSetThreadInfo set_thr = nullptr;
+                std::memcpy(&set_thr, &raw, sizeof(set_thr));
+                PowerThrottlingState thr_state{1u, 0x1u, 0x1u};
+                (void)set_thr(::GetCurrentThread(), 4, &thr_state,
+                              static_cast<DWORD>(sizeof(thr_state)));
+            }
+        }
+
+        HMODULE pdh_mod =
+            ::LoadLibraryExW(L"pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!pdh_mod)
+            return;
+
+        using PfnOpenQuery = PDH_STATUS(WINAPI*)(LPCWSTR, DWORD_PTR, PDH_HQUERY*);
+        using PfnAddEnglishCounter =
+            PDH_STATUS(WINAPI*)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER*);
+        using PfnCollectQueryData = PDH_STATUS(WINAPI*)(PDH_HQUERY);
+        using PfnGetArrayW = PDH_STATUS(WINAPI*)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD,
+                                                 PDH_FMT_COUNTERVALUE_ITEM_W*);
+        using PfnCloseQuery = PDH_STATUS(WINAPI*)(PDH_HQUERY);
+
+        const auto resolve_fn = [pdh_mod]<typename Fn>(const char* sym) noexcept -> Fn
+        {
+            FARPROC raw = ::GetProcAddress(pdh_mod, sym);
+            Fn fn = nullptr;
+            if (raw)
+                std::memcpy(&fn, &raw, sizeof(fn));
+            return fn;
+        };
+        const auto fn_open = resolve_fn.operator()<PfnOpenQuery>("PdhOpenQueryW");
+        const auto fn_add = resolve_fn.operator()<PfnAddEnglishCounter>("PdhAddEnglishCounterW");
+        const auto fn_collect = resolve_fn.operator()<PfnCollectQueryData>("PdhCollectQueryData");
+        const auto fn_get_array =
+            resolve_fn.operator()<PfnGetArrayW>("PdhGetFormattedCounterArrayW");
+        const auto fn_close = resolve_fn.operator()<PfnCloseQuery>("PdhCloseQuery");
+
+        PDH_HQUERY query = nullptr;
+        PDH_HCOUNTER counter = nullptr;
+        if (!fn_open || !fn_add || !fn_collect || !fn_get_array || !fn_close ||
+            fn_open(nullptr, 0, &query) != ERROR_SUCCESS || !query ||
+            fn_add(query, L"\\GPU Engine(*engtype_3D)\\Utilization Percentage", 0, &counter) !=
+                ERROR_SUCCESS ||
+            !counter)
+        {
+            if (query && fn_close)
+                (void)fn_close(query);
+            ::FreeLibrary(pdh_mod);
+            return;
+        }
+
+        std::vector<std::byte> raw_buf(16384);
+        bool primed = false;
+
+        for (;;)
+        {
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (stopping_)
+                    break;
+                if (!active_)
+                {
+                    primed = false;
+                    cv_.wait(lock, [this] { return stopping_ || active_; });
+                    if (stopping_)
+                        break;
+                }
+                else
+                {
+                    cv_.wait_for(lock, std::chrono::milliseconds(250),
+                                 [this] { return stopping_ || !active_; });
+                    if (stopping_)
+                        break;
+                    if (!active_)
+                    {
+                        primed = false;
+                        continue;
+                    }
+                }
+            }
+
+            if (fn_collect(query) != ERROR_SUCCESS)
+                continue;
+            if (!primed)
+            {
+                primed = true;
+                continue;
+            }
+
+            DWORD buf_bytes = static_cast<DWORD>(raw_buf.size());
+            DWORD item_count = 0;
+            PDH_STATUS st = fn_get_array(
+                counter, PDH_FMT_DOUBLE, &buf_bytes, &item_count,
+                reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(raw_buf.data()));
+            if (st == static_cast<PDH_STATUS>(PDH_MORE_DATA) && buf_bytes > raw_buf.size() &&
+                buf_bytes <= 4U * 1024U * 1024U)
+            {
+                raw_buf.resize(buf_bytes + 4096U);
+                buf_bytes = static_cast<DWORD>(raw_buf.size());
+                item_count = 0;
+                st = fn_get_array(
+                    counter, PDH_FMT_DOUBLE, &buf_bytes, &item_count,
+                    reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(raw_buf.data()));
+            }
+            if (st != ERROR_SUCCESS || item_count == 0)
+                continue;
+
+            struct Bucket
+            {
+                std::uint64_t hash = 0;
+                double sum = 0.0;
+            };
+            std::array<Bucket, 16> buckets{};
+            std::size_t bucket_count = 0;
+            double fallback_max = 0.0;
+
+            const auto* items =
+                reinterpret_cast<const PDH_FMT_COUNTERVALUE_ITEM_W*>(raw_buf.data());
+            for (DWORD i = 0; i < item_count; ++i)
+            {
+                if (items[i].FmtValue.CStatus != ERROR_SUCCESS)
+                    continue;
+                const double val = items[i].FmtValue.doubleValue;
+                if (!std::isfinite(val) || val <= 0.0)
+                    continue;
+                const std::uint64_t h = hash_engine_key(items[i].szName);
+                bool merged = false;
+                for (std::size_t b = 0; b < bucket_count; ++b)
+                {
+                    if (buckets[b].hash == h)
+                    {
+                        buckets[b].sum += val;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged)
+                {
+                    if (bucket_count < buckets.size())
+                        buckets[bucket_count++] = {h, val};
+                    else
+                        fallback_max = std::max(fallback_max, val);
+                }
+            }
+
+            double peak = fallback_max;
+            for (std::size_t b = 0; b < bucket_count; ++b)
+                peak = std::max(peak, buckets[b].sum);
+            max_gpu_pct_.store(static_cast<float>(std::clamp(peak, 0.0, 100.0)),
+                               std::memory_order_relaxed);
+        }
+
+        (void)fn_close(query);
+        ::FreeLibrary(pdh_mod);
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    bool started_ = false;
+    bool stopping_ = false;
+    bool active_ = false;
+    std::atomic<float> max_gpu_pct_{0.0f};
+};
+
 HICON create_tray_hicon(const std::string& assets_dir)
 {
     if (!assets_dir.empty())
@@ -1533,6 +1795,7 @@ class Host::Impl
         uninstall_occlusion_hooks();
         if (active_instance_ == this)
             active_instance_ = nullptr;
+        gpu_sampler_.shutdown();
         input_shield_.shutdown();
         if (frame_timer_)
         {
@@ -1649,6 +1912,7 @@ class Host::Impl
     HICON custom_tray_icon_ = nullptr;
     TrayIconWorker tray_worker_;
     InputShieldWorker input_shield_;
+    GpuLoadSampler gpu_sampler_;
     std::vector<InputShieldEvent> drained_shield_events_;
     bool tray_added_ = false;
     bool desktop_attached_ = false;
@@ -1674,6 +1938,9 @@ class Host::Impl
     int last_character_index_ = -1;
     int last_bg_index_ = -2;
     POINT last_polled_cursor_{-32000, -32000};
+    Clock::time_point last_cursor_move_tp_{};
+    double adaptive_fps_ = 0.0;
+    double ema_work_ms_ = 0.0;
     bool debug_log_active_ = false;
     struct DebugFrameStats
     {
@@ -2699,6 +2966,8 @@ void Host::Impl::switch_output(const std::string& output_name)
     sync_host_choices_to_ui();
     occlusion_dirty_ = true;
     force_vk_layer_refresh_ = true;
+    adaptive_fps_ = 0.0;
+    ema_work_ms_ = 0.0;
     refresh_availability();
     next_frame_ = Clock::now();
     std::fprintf(stderr, "[win32] switched output=%s geometry=%dx%d+%d+%d\n", output_.name.c_str(),
@@ -2762,6 +3031,8 @@ void Host::Impl::switch_gpu(const std::string& gpu_selector)
     }
     sync_host_choices_to_ui();
     update_tray_tooltip();
+    adaptive_fps_ = 0.0;
+    ema_work_ms_ = 0.0;
     last_frame_ = next_frame_ = Clock::now();
 }
 
@@ -2803,7 +3074,7 @@ void Host::Impl::dump_debug_snapshot(const char* stage) noexcept
         if (const char* bn = nekomote_wallpaper_background_name(wallpaper_, cur_bg); bn && *bn)
             bg_name_str = bn;
     }
-    const int fps_cfg = wallpaper_ ? nekomote_wallpaper_fps_limit(wallpaper_) : -1;
+    const int min_fps_cfg = wallpaper_ ? nekomote_wallpaper_min_fps(wallpaper_) : 45;
     const int paused = wallpaper_ ? nekomote_wallpaper_paused(wallpaper_) : 0;
     const int muted = wallpaper_ ? nekomote_wallpaper_muted(wallpaper_) : 0;
     const float vol = wallpaper_ ? nekomote_wallpaper_volume(wallpaper_) : 0.0f;
@@ -2818,11 +3089,11 @@ void Host::Impl::dump_debug_snapshot(const char* stage) noexcept
              width_, height_, output_.x, output_.y, output_.refresh_hz,
              options_.gpu.empty() ? "<auto>" : options_.gpu.c_str());
     log.logf("snapshot",
-             "char=[%d]%s bg=[%d]%s fps_limit=%d paused=%d muted=%d vol=%.2f ui_open=%d "
+             "char=[%d]%s bg=[%d]%s min_fps=%d max_fps=%d paused=%d muted=%d vol=%.2f ui_open=%d "
              "occluded=%d session_unavail=%d chars_total=%d bgs_total=%d",
-             cur_char, char_name_str.c_str(), cur_bg, bg_name_str.c_str(), fps_cfg, paused, muted,
-             static_cast<double>(vol), ui_open, output_occluded_ ? 1 : 0,
-             session_unavailable_ ? 1 : 0,
+             cur_char, char_name_str.c_str(), cur_bg, bg_name_str.c_str(), min_fps_cfg,
+             std::max(output_.refresh_hz, 60), paused, muted, static_cast<double>(vol), ui_open,
+             output_occluded_ ? 1 : 0, session_unavailable_ ? 1 : 0,
              wallpaper_ ? nekomote_wallpaper_character_count(wallpaper_) : 0,
              wallpaper_ ? nekomote_wallpaper_background_count(wallpaper_) : 0);
     for (std::size_t i = 0; i < cached_outputs_.size(); ++i)
@@ -2866,10 +3137,11 @@ void Host::Impl::maybe_log_debug_heartbeat(int effective_fps) noexcept
 
     DebugLogManager::instance().logf(
         "perf",
-        "fps=%.1f target=%d ticks=%llu bg=%llu char=%llu char_off=%llu gear2=%llu "
+        "fps=%.1f target=%d gpu=%.0f%% ticks=%llu bg=%llu char=%llu char_off=%llu gear2=%llu "
         "ui=(%llu,%llu,%llu) ui_off=%llu skip=%llu mem=%.1fMB audio=%d(err=%d) "
         "occluded=%d movesize=%d",
-        actual_fps, effective_fps, static_cast<unsigned long long>(debug_stats_.ticks),
+        actual_fps, effective_fps, static_cast<double>(gpu_sampler_.max_gpu_percent()),
+        static_cast<unsigned long long>(debug_stats_.ticks),
         static_cast<unsigned long long>(debug_stats_.bg_dirty),
         static_cast<unsigned long long>(debug_stats_.char_dirty),
         static_cast<unsigned long long>(debug_stats_.char_offset_only),
@@ -3356,10 +3628,11 @@ void Host::Impl::flush_coalesced_pointer()
     if (external_drag)
     {
         // 拖动外部应用窗口、桌面框选或按住非壁纸控件移动鼠标期间：
-        // 保持角色视线实时跟随光标（配合窗口拖动期 30 FPS 节流维持低功耗），仅隐藏输入盾避免抢占外部焦点与拖拽。
+        // 保持角色视线实时跟随光标（配合自适应帧率控制器按负载与拖动状态平滑降帧至最低帧率下限），仅隐藏输入盾避免抢占外部焦点。
         if (pt.x != last_polled_cursor_.x || pt.y != last_polled_cursor_.y)
         {
             last_polled_cursor_ = pt;
+            last_cursor_move_tp_ = Clock::now();
             forward_gaze_position(pt);
         }
         if (options_.mode == HostMode::wallpaper)
@@ -3382,6 +3655,7 @@ void Host::Impl::flush_coalesced_pointer()
         return;
 
     last_polled_cursor_ = pt;
+    last_cursor_move_tp_ = Clock::now();
 
     // 按帧率节奏同步采样一次全局光标坐标：零 WM_INPUT 内核唤醒风暴，同时保持桌面、应用窗口与控件上的平滑目光跟随。
     forward_gaze_position(pt);
@@ -3521,6 +3795,9 @@ void Host::Impl::refresh_availability()
         (void)vk_presenter_.wait_ready();
 #endif
     host_unavailable_ = unavailable;
+    gpu_sampler_.set_active(!unavailable);
+    if (!unavailable)
+        adaptive_fps_ = 0.0;
     apply_runtime_qos(unavailable);
     check(nekomote_wallpaper_set_output_available(wallpaper_, unavailable ? 0 : 1),
           "set Win32 host availability");
@@ -3676,6 +3953,8 @@ void Host::Impl::render()
         }
     }
     const bool paused = nekomote_wallpaper_paused(wallpaper_) != 0;
+    if (live_mode)
+        gpu_sampler_.set_active(!paused && !host_unavailable_);
     if (paused && options_.capture.empty() && !nekomote_wallpaper_needs_render(wallpaper_))
     {
         last_frame_ = now;
@@ -3684,6 +3963,7 @@ void Host::Impl::render()
         return;
     }
     idle_wait_ = false;
+    bool did_gpu_work = true;
 
 #if defined(NEKOMOTE_HAS_VULKAN)
     if (options_.backend == Backend::vulkan && options_.capture.empty())
@@ -3736,6 +4016,7 @@ void Host::Impl::render()
             }
         }
 
+        did_gpu_work = (plan.frame_dirty != 0);
         if (plan.frame_dirty != 0)
         {
             bool any_ui_content = false;
@@ -3860,19 +4141,70 @@ void Host::Impl::render()
 
     ++rendered_frames_;
     last_frame_ = now;
-    const int fps = nekomote_wallpaper_fps_limit(wallpaper_);
-    if (fps < 0)
-        throw std::runtime_error("invalid wallpaper FPS limit");
-    // 桌面合成受目标显示器物理刷新率限制；选择“无限制”(fps==0) 时在正式壁纸模式下对齐目标屏幕刷新率（如 180Hz），
-    // 避免独显无意义渲染数百帧丢弃画面而打满跨显卡 PCIe DMA 带宽并拉高驱动 DPC 导致鼠标与音频卡顿。
-    int effective_fps =
-        (fps > 0) ? fps : (live_mode ? std::max(output_.refresh_hz, 60) : 0);
-    if (live_mode && external_movesize_active_.load(std::memory_order_relaxed) &&
-        !interactive_button_held_ && !input_shield_.is_button_held())
+    const auto finished_now = Clock::now();
+    if (did_gpu_work)
     {
-        if (effective_fps == 0 || effective_fps > 30)
-            effective_fps = 30;
+        const double work_ms =
+            std::chrono::duration<double, std::milli>(finished_now - now).count();
+        ema_work_ms_ = (ema_work_ms_ <= 0.0) ? work_ms : (ema_work_ms_ * 0.85 + work_ms * 0.15);
     }
+
+    // 自适应帧率调节器：
+    // 1. 正常静置或低负载时自动跑满目标屏幕物理刷新率（如 180 Hz，静止帧由分层跳过实现零 GPU 提交）；
+    // 2. 拖动外部窗口（保留实时视线跟随）或系统 3D 引擎高负载时，按非对称指数滤波平滑降低目标帧率，
+    //    最低不低于用户配置的 min_fps（15~120 FPS，默认 45 FPS），负载消退或松开窗口后平滑回升至屏幕刷新率。
+    int effective_fps = 0;
+    if (live_mode)
+    {
+        const int cfg_min = nekomote_wallpaper_min_fps(wallpaper_);
+        if (cfg_min < 0)
+            throw std::runtime_error("invalid wallpaper minimum FPS");
+        const int min_fps = std::clamp(cfg_min, 15, 120);
+        const int sys_hz = std::max(output_.refresh_hz, 60);
+        const int max_fps = std::max(sys_hz, min_fps);
+
+        const double gpu_pct = static_cast<double>(gpu_sampler_.max_gpu_percent());
+        double gpu_pressure = 0.0;
+        if (gpu_pct > 55.0)
+            gpu_pressure = std::clamp((gpu_pct - 55.0) / 30.0, 0.0, 1.0);
+
+        double drag_pressure = 0.0;
+        if (external_movesize_active_.load(std::memory_order_relaxed) &&
+            !interactive_button_held_ && !input_shield_.is_button_held())
+        {
+            const double since_move_s =
+                last_cursor_move_tp_.time_since_epoch().count() == 0
+                    ? 0.0
+                    : std::chrono::duration<double>(finished_now - last_cursor_move_tp_).count();
+            drag_pressure =
+                (since_move_s < 0.20)
+                    ? 1.0
+                    : std::clamp(1.0 - (since_move_s - 0.20) * 1.5, 0.35, 1.0);
+        }
+
+        const double self_cap_fps =
+            (ema_work_ms_ > 0.5) ? (1000.0 / (ema_work_ms_ * 1.25)) : static_cast<double>(max_fps);
+        const double pressure = std::max(gpu_pressure, drag_pressure);
+        const double raw_target = std::clamp(
+            std::min(self_cap_fps, static_cast<double>(max_fps) -
+                                       pressure * static_cast<double>(max_fps - min_fps)),
+            static_cast<double>(min_fps), static_cast<double>(max_fps));
+
+        if (adaptive_fps_ <= 0.0)
+        {
+            adaptive_fps_ = raw_target;
+        }
+        else
+        {
+            const double tau = (raw_target < adaptive_fps_) ? 0.08 : 0.25;
+            const double alpha = 1.0 - std::exp(-std::clamp(dt, 0.001, 0.25) / tau);
+            adaptive_fps_ += (raw_target - adaptive_fps_) * alpha;
+        }
+        adaptive_fps_ =
+            std::clamp(adaptive_fps_, static_cast<double>(min_fps), static_cast<double>(max_fps));
+        effective_fps = std::clamp(static_cast<int>(std::lround(adaptive_fps_)), min_fps, max_fps);
+    }
+
     if (debug_log_active_)
         maybe_log_debug_heartbeat(effective_fps);
     if (effective_fps > 0)
@@ -3880,7 +4212,6 @@ void Host::Impl::render()
         const auto period = std::chrono::duration_cast<Clock::duration>(
             std::chrono::duration<double>(1.0 / static_cast<double>(effective_fps)));
         next_frame_ += period;
-        const auto finished_now = Clock::now();
         // 对齐 E-mote (emoteplayer.js) 的余数保相节流算法：单帧轻微超时不丢弃下一拍相位，
         // 仅当落后超过整整一帧周期时才按周期取模对齐，彻底消除 >60 FPS 偶发微超时被腰斩至半帧率的问题。
         if (finished_now > next_frame_)
@@ -3929,6 +4260,8 @@ void Host::Impl::run()
 
     if (options_.pause_on_session_events && options_.frames == 0)
         session_monitor_ = std::make_unique<nekomote::host_session::Monitor>();
+    if (options_.frames == 0 && options_.capture.empty())
+        gpu_sampler_.start();
 
     last_frame_ = next_frame_ = Clock::now();
     Clock::time_point armed_timer_wake{};

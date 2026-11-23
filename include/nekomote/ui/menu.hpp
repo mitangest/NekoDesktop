@@ -23,7 +23,8 @@ struct HostChoice
 struct MenuState
 {
     SidebarState sidebar{};
-    int fps_limit{60};
+    int min_fps{application::WallpaperConfig::kDefaultMinFps};
+    bool min_fps_dragging{false};
     bool locked{false};
     bool muted{false};
     float volume{0.5f};

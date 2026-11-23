@@ -459,6 +459,75 @@ bool Context::slider_row(const char* label, float& value, bool& dragging, float 
     return changed;
 }
 
+bool Context::int_slider_row(const char* label, const char* unit, int& value, int min_val,
+                             int max_val, bool& dragging, float x, float y, float w, float h,
+                             const Style& style)
+{
+    if (!painter_ || max_val <= min_val)
+        return false;
+
+    const bool hover = mouse_in_rect(x, y, w, h);
+    if (hover || dragging)
+        painter_->draw_rounded_rect(x, y, w, h, 0, style.hover_bg, {0, 0, 0, 0});
+    const Color text_col = (hover || dragging) ? style.text_hover : style.text;
+
+    const float track_h = 4.0f;
+    const float track_x = x + 30.0f;
+    const float track_w = std::max(1.0f, w - 60.0f);
+    const float track_y = y + 33.0f;
+    const float track_cy = track_y + track_h * 0.5f;
+
+    bool changed = false;
+    const bool in_row = mouse_in_rect(x, y, w, h);
+    const float span = static_cast<float>(max_val - min_val);
+    if (dragging || (in_row && mouse_pressed_))
+    {
+        const float ratio = std::clamp((mouse_x_ - track_x) / track_w, 0.0f, 1.0f);
+        const int new_val = std::clamp(
+            min_val + static_cast<int>(std::lround(ratio * span)), min_val, max_val);
+        if (new_val != value)
+        {
+            value = new_val;
+            changed = true;
+        }
+        dragging = mouse_down_;
+    }
+
+    const int clamped_val = std::clamp(value, min_val, max_val);
+    const float ratio = static_cast<float>(clamped_val - min_val) / span;
+    const float thumb_cx = track_x + ratio * track_w;
+    const float thumb_cy = track_cy;
+    const float thumb_r = 9.0f;
+
+    char title_buf[64]{};
+    const bool is_ascii = (label != nullptr && static_cast<unsigned char>(label[0]) < 0x80);
+    if (unit && unit[0] != '\0')
+    {
+        std::snprintf(title_buf, sizeof(title_buf), is_ascii ? "%s: %d %s" : "%s：%d %s",
+                      label ? label : "", clamped_val, unit);
+    }
+    else
+    {
+        std::snprintf(title_buf, sizeof(title_buf), is_ascii ? "%s: %d" : "%s：%d",
+                      label ? label : "", clamped_val);
+    }
+    painter_->draw_text(x + 30.0f, y + 6.0f, title_buf, style.font_size, text_col);
+
+    const Color off_bg{0.435f, 0.306f, 0.216f, 0.28f};
+    painter_->draw_rounded_rect(track_x, track_y, track_w, track_h, track_h * 0.5f, off_bg,
+                                {0, 0, 0, 0});
+
+    const float filled_w = std::clamp(thumb_cx - track_x, 0.0f, track_w);
+    if (filled_w > 0.0f)
+        painter_->draw_rounded_rect(track_x, track_y, filled_w, track_h, track_h * 0.5f,
+                                    style.accent, {0, 0, 0, 0});
+
+    painter_->draw_circle(thumb_cx, thumb_cy, thumb_r, Color(1, 1, 1, 1),
+                          Color(0.3f, 0.2f, 0.2f, 0.20f), 1.0f);
+
+    return changed;
+}
+
 void Context::section_header(const char* label, float x, float y, float /*w*/, float h,
                              const Style& style)
 {

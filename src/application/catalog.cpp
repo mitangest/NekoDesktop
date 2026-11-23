@@ -425,6 +425,7 @@ WallpaperConfig WallpaperConfig::load(const fs::path& path)
                               "origin_x",
                               "origin_y",
                               "fps",
+                              "min_fps",
                               "show_fps",
                               "fps_position",
                               "mute",
@@ -496,6 +497,16 @@ WallpaperConfig WallpaperConfig::load(const fs::path& path)
             fail("fps");
         config.fps = json["fps"].get<int>();
     }
+    if (json.contains("min_fps"))
+    {
+        if (!json["min_fps"].is_number_integer() ||
+            json["min_fps"] < kMinConfigurableMinFps ||
+            json["min_fps"] > kMaxConfigurableMinFps)
+        {
+            fail("min_fps");
+        }
+        config.min_fps = json["min_fps"].get<int>();
+    }
     if (json.contains("fps_position"))
     {
         if (!json["fps_position"].is_string())
@@ -550,7 +561,8 @@ void WallpaperConfig::save(const fs::path& path) const
         if (!std::isfinite(value))
             throw std::invalid_argument(path.string() + ": cannot save non-finite panel values");
     if (scale <= 0 || background_fade_seconds < 0 || volume < 0.0f || volume > 1.0f ||
-        (fps != 0 && (fps < 5 || fps > 240)))
+        (fps != 0 && (fps < 5 || fps > 240)) || min_fps < kMinConfigurableMinFps ||
+        min_fps > kMaxConfigurableMinFps)
         throw std::invalid_argument(path.string() + ": cannot save invalid panel scale/fade/FPS");
     if (character.find('\0') != std::string::npos || background.find('\0') != std::string::npos ||
         preferred_output.find('\0') != std::string::npos ||
@@ -564,6 +576,7 @@ void WallpaperConfig::save(const fs::path& path) const
     json["origin_x"] = origin_x;
     json["origin_y"] = origin_y;
     json["fps"] = fps;
+    json["min_fps"] = min_fps;
     json["show_fps"] = show_fps;
     switch (fps_position)
     {
