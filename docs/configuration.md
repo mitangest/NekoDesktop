@@ -37,10 +37,11 @@
   "show_fps": false,
   "background_fade_seconds": 0.4,
   "volume": 0.5,
-  "muted": false,
-  "locked": false,
-  "host_output": "\\\\.\\DISPLAY1",
-  "host_gpu": "pci:0000:01:00.0",
+  "mute": false,
+  "lock_transform": false,
+  "debug_log": false,
+  "preferred_output": "\\\\.\\DISPLAY1",
+  "preferred_gpu": "pci:0000:01:00.0",
   "transform_saved": true,
   "origin_x": 0.0,
   "origin_y": -120.0,
@@ -62,10 +63,11 @@
 | `fps` | `int` | 目标帧率上限（`30` / `60` / `120`，`0` 表示不限制帧率） |
 | `fit` | `bool` | 切换角色时是否自动按屏幕尺寸适配缩放 |
 | `show_fps` | `bool` | 是否在屏幕左上角显示实时 FPS 监测浮层 |
-| `volume` / `muted` | `float` / `bool` | 语音音量（`0.0 ~ 1.0`）与静音开关 |
-| `locked` | `bool` | 锁定角色位置与缩放（锁定后左键拖拽与滚轮不再移动/缩放角色，目光仍跟随） |
-| `host_output` | `string` | 显示壁纸的目标显示器设备名（如 `\\.\DISPLAY1`） |
-| `host_gpu` | `string` | 指定 Vulkan 渲染显卡 PCI 选择器（如 `pci:0000:01:00.0`，空串为自动选择） |
+| `volume` / `mute` | `float` / `bool` | 语音音量（`0.0 ~ 1.0`）与静音开关 |
+| `lock_transform` | `bool` | 锁定角色位置与缩放（锁定后左键拖拽与滚轮不再移动/缩放角色，目光仍跟随） |
+| `debug_log` | `bool` | DeBUG 调试日志开关（默认 `false` 不产生任何日志；开启后将全部运行日志与每 5 秒性能心跳实时写入 `<exe所在目录>\logs\nekomote_YYYYMMDD_HHMMSS.log`，最多保留最近 10 份） |
+| `preferred_output` | `string` | 显示壁纸的目标显示器设备名（如 `\\.\DISPLAY1`） |
+| `preferred_gpu` | `string` | 指定 Vulkan 渲染显卡 PCI 选择器（如 `pci:0000:01:00.0`，空串为自动选择） |
 | `origin_x`, `origin_y`, `scale` | `float` | 当前角色手动拖拽/滚轮调整后的中心偏移与缩放倍率 |
 | `icon_x`, `icon_y`, `sidebar_*` | `float` / `bool` | 控制面板入口按钮与侧边栏的自定义停靠坐标 |
 

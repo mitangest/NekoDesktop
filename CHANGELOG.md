@@ -4,6 +4,19 @@
 
 ---
 
+## [0.7.4] - 2026-11-23
+
+### 控件设置新增 DeBUG 运行日志开关与统一外置资源中文名配置
+- **设置面板“调试 → 开启 DeBUG 日志”开关与零开销按需日志采集（`DebugLogManager`）**：
+  - 在 `WallpaperConfig` 新增持久化布尔字段 `debug_log`（默认 `false`），并在侧边栏“设置”抽屉底部新增“调试 → 开启 DeBUG 日志”开关及 C ABI 查询/启动预读接口（`nekomote_wallpaper_debug_log`、`nekomote_read_panel_debug_log`）。
+  - **关闭态零开销**：关闭时不创建 `logs/` 目录与日志文件、不重定向 `stderr`、不启动后台线程，零磁盘 I/O。
+  - **开启态全链路日志采集**：开启瞬间（含启动前已开启及运行中热切换）在 `<exe_dir>/logs/nekomote_YYYYMMDD_HHMMSS.log` 创建带毫秒级时间戳的 UTF-8 日志文件（自动轮转保留最近 10 份），通过匿名管道无阻塞接管全局 `stderr`（覆盖 Vulkan / DComp / WASAPI / 会话监听 / 控制器），并记录硬件与角色状态快照、角色/背景/显示/显卡热切换、遮挡与外部窗口拖动事件、Gear 1/2 交换链切换、未处理崩溃异常与每 5 秒性能心跳（实际 FPS、各分层脏帧计数、跳过帧数、内存工作集与音频状态）。
+- **统一外置资源中文名配置文件（`assets/names.json`）**：
+  - 在 `AssetCatalog::scan` 中引入统一根目录配置文件 `assets/names.json`，集中外置 `character_groups`（打破原硬编码限制，新增角色分组无需重编程序）、`characters`、`backgrounds`（同时支持带 `.png` 与不带 `.png` 键名）与 `dynamic_backgrounds` 的简体中文名称；自动兼容 Windows 记事本 UTF-8 BOM 并完全向下兼容旧版分散字典文件与 `meta.json`。
+  - 已为外置资源目录 `D:\MFiles\NekoDesktop\assets\names.json` 生成全量中文名称映射（覆盖全部 8 个角色分组、195 个角色变体、16 张静态背景与 35 组动态背景）。
+
+---
+
 ## [0.7.3] - 2026-11-23
 
 ### 互动期 GPU 占用根治重构（多控件独立视觉层 + 锚定紧凑拖拽档）与外部窗口拖拽视线跟随恢复

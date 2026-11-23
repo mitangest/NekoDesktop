@@ -862,6 +862,101 @@ TEST_CASE("Catalog reads Simplified Chinese character names and group titles", "
     fs::remove_all(root);
 }
 
+TEST_CASE("Catalog loads unified external assets/names.json with BOM tolerance and overrides",
+          "[catalog]")
+{
+    const auto root = fs::temp_directory_path() / "nekomote_unified_names_test";
+    fs::remove_all(root);
+    fs::create_directories(root / "characters" / "shigure" / "kimono");
+    fs::create_directories(root / "characters" / "chocola" / "casual");
+    fs::create_directories(root / "backgrounds" / "dynamic" / "BG_DYN");
+    std::ofstream(root / "characters" / "shigure" / "kimono" / "model.nkm").put('x');
+    std::ofstream(root / "characters" / "shigure" / "kimono" / "session.nks.json").put('x');
+    std::ofstream(root / "characters" / "chocola" / "casual" / "model.nkm").put('x');
+    std::ofstream(root / "characters" / "chocola" / "casual" / "session.nks.json").put('x');
+    std::ofstream(root / "backgrounds" / "BG_A.png").put('x');
+    std::ofstream(root / "backgrounds" / "BG_B.png").put('x');
+    std::ofstream(root / "backgrounds" / "dynamic" / "BG_DYN" / "day.png").put('x');
+    {
+        std::ofstream f(root / "backgrounds" / "dynamic" / "BG_DYN" / "config.json");
+        f << R"({"phases":[{"image":"day.png","start":"06:00"}]})";
+    }
+    {
+        // 带 UTF-8 BOM 写入统一外部名称配置，校验记事本编辑兼容、新增分组名、无扩展名背景匹配与覆盖优先级。
+        std::ofstream f(root / "names.json", std::ios::binary);
+        f << "\xEF\xBB\xBF"
+          << R"({
+  "version": 1,
+  "character_groups": {
+    "shigure": "时雨",
+    "chocola": "巧克力·自定义"
+  },
+  "characters": {
+    "shigure/kimono": "和服·原版",
+    "chocola/casual": "常服·覆盖"
+  },
+  "backgrounds": {
+    "BG_A.png": "静态图甲",
+    "BG_B": "静态图乙"
+  },
+  "dynamic_backgrounds": {
+    "BG_DYN": "测试动态场景"
+  }
+})";
+    }
+
+    const auto catalog = AssetCatalog::scan(root);
+    REQUIRE(catalog.character_groups.size() == 2);
+    REQUIRE(catalog.character_groups[0].id == "chocola");
+    REQUIRE(catalog.character_groups[0].title == "巧克力·自定义");
+    REQUIRE(catalog.character_groups[1].id == "shigure");
+    REQUIRE(catalog.character_groups[1].title == "时雨");
+
+    const auto* shigure = catalog.find_character("shigure/kimono");
+    REQUIRE(shigure != nullptr);
+    REQUIRE(shigure->display_name == "和服·原版");
+    const auto* chocola = catalog.find_character("chocola/casual");
+    REQUIRE(chocola != nullptr);
+    REQUIRE(chocola->display_name == "常服·覆盖");
+
+    const auto* bg_a = catalog.find_background("BG_A");
+    REQUIRE(bg_a != nullptr);
+    REQUIRE(bg_a->display_name == "静态图甲");
+    const auto* bg_b = catalog.find_background("BG_B");
+    REQUIRE(bg_b != nullptr);
+    REQUIRE(bg_b->display_name == "静态图乙");
+    const auto* bg_dyn = catalog.find_background("BG_DYN");
+    REQUIRE(bg_dyn != nullptr);
+    REQUIRE(bg_dyn->display_name == "测试动态场景");
+
+    fs::remove_all(root);
+}
+
+TEST_CASE("WallpaperConfig persists and validates debug_log flag", "[controller][config]")
+{
+    const auto root = fs::temp_directory_path() / "nekomote_debug_cfg_test";
+    fs::remove_all(root);
+    fs::create_directories(root);
+    const auto path = root / "panel.json";
+
+    WallpaperConfig cfg;
+    REQUIRE_FALSE(cfg.debug_log);
+    cfg.debug_log = true;
+    cfg.save(path);
+    REQUIRE(WallpaperConfig::load(path).debug_log);
+
+    cfg.debug_log = false;
+    cfg.save(path);
+    REQUIRE_FALSE(WallpaperConfig::load(path).debug_log);
+
+    {
+        std::ofstream bad(path);
+        bad << R"({"version": 1, "debug_log": "yes"})";
+    }
+    REQUIRE_THROWS_AS(WallpaperConfig::load(path), std::invalid_argument);
+    fs::remove_all(root);
+}
+
 TEST_CASE("Catalog resolves real assets Simplified Chinese character names if present",
           "[catalog][assets]")
 {

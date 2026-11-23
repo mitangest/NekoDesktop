@@ -691,6 +691,9 @@ extern "C"
     /* 控制共享面板是否显示“退出程序”按钮（独立宿主传 1，嵌入式宿主默认 0），并轮询一次性退出请求。 */
     nekomote_error nekomote_wallpaper_set_exit_enabled(nekomote_wallpaper* wp, int enabled);
     int nekomote_wallpaper_poll_exit_request(nekomote_wallpaper* wp);
+    /* 查询用户在设置面板中是否开启了 DeBUG 运行日志开关，及启动前预读持久化状态。 */
+    int nekomote_wallpaper_debug_log(const nekomote_wallpaper* wp);
+    int nekomote_read_panel_debug_log(const char* state_path);
 
     /* Audio state. Returns one of NEKOMOTE_AUDIO_STATE_* below.
      * audio_rms returns 0..1 (0 when disabled). audio_error returns the

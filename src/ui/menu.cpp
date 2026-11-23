@@ -44,6 +44,8 @@ constexpr const char* kPrimaryBadge = "主屏";
 constexpr const char* kGpuSection = "渲染显卡";
 constexpr const char* kAutoGpu = "自动选择";
 constexpr const char* kDefaultBadge = "默认";
+constexpr const char* kDebugSection = "调试";
+constexpr const char* kEnableDebug = "开启 DeBUG 日志";
 constexpr const char* kExitApp = "退出程序";
 
 struct FpsOption
@@ -78,7 +80,7 @@ bool prepare_menu_text(FontMetrics& font, const application::AssetCatalog& catal
                               kFpsDisplay,       kEnableFps,       kFpsPosition,   kCorners[0],
                               kCorners[1],       kCorners[2],      kCorners[3],    kOutputSection,
                               kPrimaryBadge,     kGpuSection,      kAutoGpu,       kDefaultBadge,
-                              kExitApp})
+                              kDebugSection,     kEnableDebug,     kExitApp})
         append(label);
     for (const auto& item : outputs)
     {
@@ -164,6 +166,7 @@ void build_sidebar(Context& ctx, Painter& painter, const application::AssetCatal
             kSectionHeaderHeight + static_cast<float>(std::size(kFpsOptions)) * kRadioRowHeight;
         content_scrollable_h +=
             kSectionHeaderHeight + 2.0f * kSwitchRowHeight + kSwitchRowHeight + kSliderRowHeight;
+        content_scrollable_h += kSectionHeaderHeight + kSwitchRowHeight;
     }
     if (menu.can_exit)
         content_scrollable_h += kDrawerHeaderHeight;
@@ -474,6 +477,19 @@ void build_sidebar(Context& ctx, Painter& painter, const application::AssetCatal
             if (ctx.reset_button(kResetPosition, sidebar_x, curr_y, sidebar.width, kSwitchRowHeight,
                                  style))
                 controller.reset_character_transform();
+        }
+        curr_y += kSwitchRowHeight;
+
+        if (is_row_visible(curr_y, kSectionHeaderHeight))
+            ctx.section_header(kDebugSection, sidebar_x, curr_y, sidebar.width,
+                               kSectionHeaderHeight, style);
+        curr_y += kSectionHeaderHeight;
+        if (is_row_visible(curr_y, kSwitchRowHeight) &&
+            ctx.switch_row(kEnableDebug, controller.config().debug_log, sidebar_x, curr_y,
+                           sidebar.width, kSwitchRowHeight, style))
+        {
+            if (!controller.no_save())
+                controller.save_config(controller.config_path());
         }
         curr_y += kSwitchRowHeight;
     }

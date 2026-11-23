@@ -2194,4 +2194,26 @@ extern "C"
         return (wp && wp->instance) ? wp->instance->audio_error() : 0;
     }
 
+    int nekomote_wallpaper_debug_log(const nekomote_wallpaper* wp)
+    {
+        return (wp && wp->instance && wp->instance->debug_log()) ? 1 : 0;
+    }
+
+    int nekomote_read_panel_debug_log(const char* state_path)
+    {
+        try
+        {
+            const std::filesystem::path resolved =
+                (state_path && *state_path)
+                    ? std::filesystem::absolute(std::filesystem::path(state_path)).lexically_normal()
+                    : nekomote::application::default_panel_config_path();
+            const auto cfg = nekomote::application::WallpaperConfig::load(resolved);
+            return cfg.debug_log ? 1 : 0;
+        }
+        catch (...)
+        {
+            return 0;
+        }
+    }
+
 } // extern "C"

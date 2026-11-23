@@ -15,6 +15,7 @@
 #include <string>
 #include <utility>
 
+#include "debug_log.hpp"
 #include "host.hpp"
 #include "options.hpp"
 
@@ -123,6 +124,12 @@ int main(int argc, char** argv)
     }
     catch (const std::exception& error)
     {
+        if (nekomote::win32::DebugLogManager::instance().is_enabled())
+        {
+            nekomote::win32::DebugLogManager::instance().logf("fatal", "主流程异常终止: %s",
+                                                              error.what());
+            nekomote::win32::DebugLogManager::instance().shutdown();
+        }
         if (has_console)
             std::cerr << "nekomote_win32: " << error.what() << '\n';
         else

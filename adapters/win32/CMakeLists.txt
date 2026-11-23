@@ -4,6 +4,7 @@ add_executable(nekomote_win32 WIN32
     main.cpp
     host.cpp
     options.cpp
+    debug_log.cpp
     dcomp_vk_presenter.cpp
     nekomote_win32.rc)
 

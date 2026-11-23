@@ -1,4 +1,5 @@
 #include "dcomp_vk_presenter.hpp"
+#include "debug_log.hpp"
 
 #if defined(NEKOMOTE_HAS_VULKAN)
 
@@ -1622,6 +1623,10 @@ struct DCompVkPresenter::Impl
         char_recent_dirty = {};
         char_recent_head = 0;
         next_char_slot = 0;
+        DebugLogManager::instance().logf(
+            "dcomp_vk", "char swapchain created: %dx%d at (%d,%d) gear=%s alpha=%s", cw, ch, vis_x,
+            vis_y, drag_mode ? "Gear2-Drag" : "Gear1-Steady",
+            opaque_char_backdrop ? "IGNORE" : "PREMULTIPLIED");
         return true;
     }
 
@@ -2194,7 +2199,10 @@ bool DCompVkPresenter::replace_window(HWND new_hwnd) noexcept
     if (p.recording || !p.device || !new_hwnd || !::IsWindow(new_hwnd))
         return false;
     p.drain_present_worker();
-    return p.bind_dcomp_window(new_hwnd);
+    const bool ok = p.bind_dcomp_window(new_hwnd);
+    DebugLogManager::instance().logf("dcomp_vk", "replace_window hwnd=%p ok=%d",
+                                     static_cast<void*>(new_hwnd), ok ? 1 : 0);
+    return ok;
 }
 
 bool DCompVkPresenter::wait_ready() noexcept

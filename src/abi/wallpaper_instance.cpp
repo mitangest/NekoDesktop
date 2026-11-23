@@ -2918,6 +2918,11 @@ int WallpaperInstance::audio_error() const
     return audio_device_->snapshot().error;
 }
 
+bool WallpaperInstance::debug_log() const noexcept
+{
+    return controller_.config().debug_log;
+}
+
 std::string WallpaperInstance::last_error() const
 {
     return error_string_;

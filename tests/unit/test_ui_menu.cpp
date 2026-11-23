@@ -746,3 +746,37 @@ TEST_CASE("Sidebar renders exit action only when enabled and reports click", "[u
     REQUIRE(fixture.menu.exit_requested);
     fixture.ctx.mouse_button(0, 0);
 }
+
+TEST_CASE("Settings drawer renders and persists DeBUG logging toggle", "[ui_menu][config][debug]")
+{
+    MenuFixture fixture;
+    fixture.painter.vh = 2400;
+    const auto path = fixture.root / "panel.json";
+    fixture.controller.load_config(path);
+    fixture.click_drawer(2);
+
+    REQUIRE(fixture.painter.contains("调试"));
+    REQUIRE(fixture.painter.contains("开启 DeBUG 日志"));
+    REQUIRE_FALSE(fixture.controller.config().debug_log);
+    REQUIRE_FALSE(fs::exists(path));
+
+    const auto* dbg_ptr = fixture.painter.find("开启 DeBUG 日志");
+    REQUIRE(dbg_ptr != nullptr);
+    const auto dbg_row = *dbg_ptr;
+
+    fixture.ctx.mouse_move(dbg_row.x + 20.0f, dbg_row.y + 7.0f);
+    fixture.ctx.mouse_button(0, 1);
+    fixture.render();
+    fixture.ctx.mouse_button(0, 0);
+    fixture.render();
+    REQUIRE(fixture.controller.config().debug_log);
+    REQUIRE(nekomote::application::WallpaperConfig::load(path).debug_log);
+
+    fixture.ctx.mouse_move(dbg_row.x + 20.0f, dbg_row.y + 7.0f);
+    fixture.ctx.mouse_button(0, 1);
+    fixture.render();
+    fixture.ctx.mouse_button(0, 0);
+    fixture.render();
+    REQUIRE_FALSE(fixture.controller.config().debug_log);
+    REQUIRE_FALSE(nekomote::application::WallpaperConfig::load(path).debug_log);
+}

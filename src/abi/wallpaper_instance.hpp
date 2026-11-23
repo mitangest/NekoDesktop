@@ -118,6 +118,7 @@ class WallpaperInstance
     bool paused() const;
     bool muted() const;
     bool ui_open() const;
+    bool debug_log() const noexcept;
     int fps_limit() const;
     float fade_alpha() const;
     nekomote_hit_kind hit_test(double x, double y) const;

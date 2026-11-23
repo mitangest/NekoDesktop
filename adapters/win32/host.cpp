@@ -14,7 +14,9 @@
 #include <dwmapi.h>
 #include <GL/gl.h>
 #include <mmsystem.h>
+#include <psapi.h>
 #include <shellapi.h>
+#include "debug_log.hpp"
 
 #if defined(NEKOMOTE_HAS_VULKAN)
 #pragma GCC diagnostic push
@@ -1565,6 +1567,8 @@ class Host::Impl
             (void)::RedrawWindow(desktop_target_.progman, nullptr, nullptr,
                                  RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         }
+        DebugLogManager::instance().logf("win32", "壁纸宿主析构完成，准备退出进程");
+        DebugLogManager::instance().shutdown();
     }
 
     void run();
@@ -1596,6 +1600,9 @@ class Host::Impl
     void initialize_wallpaper();
     void sync_host_choices_to_ui();
     void poll_ui_hardware_requests();
+    void sync_debug_logging(std::string_view reason) noexcept;
+    void dump_debug_snapshot(const char* stage) noexcept;
+    void maybe_log_debug_heartbeat(int effective_fps) noexcept;
     void switch_output(const std::string& output_name);
     void switch_gpu(const std::string& gpu_selector);
     void setup_tray_icon();
@@ -1665,7 +1672,21 @@ class Host::Impl
     std::atomic<HWND> external_movesize_hwnd_{nullptr};
     std::atomic<uint64_t> external_movesize_start_ms_{0};
     int last_character_index_ = -1;
+    int last_bg_index_ = -2;
     POINT last_polled_cursor_{-32000, -32000};
+    bool debug_log_active_ = false;
+    struct DebugFrameStats
+    {
+        uint64_t ticks = 0;
+        uint64_t bg_dirty = 0;
+        uint64_t char_dirty = 0;
+        uint64_t char_offset_only = 0;
+        uint64_t gear2_frames = 0;
+        std::array<uint64_t, 3> ui_dirty{};
+        uint64_t ui_offset_only = 0;
+        uint64_t skipped = 0;
+    } debug_stats_{};
+    Clock::time_point last_debug_heartbeat_{};
 
     int width_ = 0;
     int height_ = 0;
@@ -1897,11 +1918,29 @@ void Host::Impl::apply_saved_panel_preferences()
 {
     if (options_.list_outputs || options_.frames != 0 || options_.assets.empty())
         return;
+    const std::string state_str = options_.state.string();
+    const char* state_cstr = state_str.empty() ? nullptr : state_str.c_str();
+    if (nekomote_read_panel_debug_log(state_cstr) != 0)
+    {
+        const auto log_dir = DebugLogManager::resolve_default_log_dir(
+            options_.state.empty() ? std::filesystem::path{} : options_.state.parent_path());
+        if (DebugLogManager::instance().set_enabled(true, log_dir, "启动配置已开启"))
+        {
+            debug_log_active_ = true;
+            last_debug_heartbeat_ = Clock::now();
+            debug_stats_ = {};
+            DebugLogManager::instance().logf(
+                "startup", "NekoDesktop version=%s pid=%lu mode=%s backend=%s assets=%s state=%s",
+                nekomote_version(), static_cast<unsigned long>(::GetCurrentProcessId()),
+                options_.mode == HostMode::mascot ? "mascot" : "wallpaper",
+                options_.backend == Backend::vulkan ? "vulkan" : "opengl",
+                options_.assets.c_str(), state_str.empty() ? "<default>" : state_str.c_str());
+        }
+    }
+
     char pref_out[256]{};
     char pref_gpu[64]{};
-    const std::string state_str = options_.state.string();
-    if (nekomote_read_panel_host_preferences(state_str.empty() ? nullptr : state_str.c_str(),
-                                             pref_out, sizeof(pref_out), pref_gpu,
+    if (nekomote_read_panel_host_preferences(state_cstr, pref_out, sizeof(pref_out), pref_gpu,
                                              sizeof(pref_gpu)) != NEKOMOTE_OK)
         return;
 
@@ -1964,6 +2003,8 @@ void CALLBACK Host::Impl::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, 
         self->external_movesize_active_.store(true, std::memory_order_relaxed);
         if (self->options_.mode == HostMode::wallpaper)
             self->input_shield_.hide();
+        DebugLogManager::instance().logf("win32", "外部窗口开始拖动/缩放 hwnd=%p",
+                                         static_cast<void*>(hwnd));
         return;
     }
     if (event == EVENT_SYSTEM_MOVESIZEEND)
@@ -1975,6 +2016,8 @@ void CALLBACK Host::Impl::win_event_proc(HWINEVENTHOOK, DWORD event, HWND hwnd, 
             self->occlusion_dirty_ = true;
             self->input_shield_.request_cover_rescan();
         }
+        DebugLogManager::instance().logf("win32", "外部窗口结束拖动/缩放 hwnd=%p",
+                                         static_cast<void*>(hwnd));
         return;
     }
 
@@ -2568,6 +2611,12 @@ void Host::Impl::initialize_wallpaper()
                   options_.session.empty() ? "" : options_.session.c_str()),
               "load diagnostic model");
     }
+    if (options_.frames == 0 && options_.capture.empty())
+    {
+        sync_debug_logging("初始化同步");
+        if (debug_log_active_)
+            dump_debug_snapshot("初始化完成");
+    }
 }
 
 void Host::Impl::sync_host_choices_to_ui()
@@ -2672,6 +2721,9 @@ void Host::Impl::switch_gpu(const std::string& gpu_selector)
     }
 
     const std::string previous_gpu = options_.gpu;
+    DebugLogManager::instance().logf("win32", "开始热切换显卡: '%s' -> '%s'",
+                                     previous_gpu.empty() ? "<auto>" : previous_gpu.c_str(),
+                                     gpu_selector.empty() ? "<auto>" : gpu_selector.c_str());
     struct RecreatingGuard
     {
         bool& flag;
@@ -2713,12 +2765,147 @@ void Host::Impl::switch_gpu(const std::string& gpu_selector)
     last_frame_ = next_frame_ = Clock::now();
 }
 
+void Host::Impl::sync_debug_logging(std::string_view reason) noexcept
+{
+    if (!wallpaper_)
+        return;
+    const bool want = (nekomote_wallpaper_debug_log(wallpaper_) != 0);
+    if (want == debug_log_active_)
+        return;
+    const auto log_dir = DebugLogManager::resolve_default_log_dir(
+        options_.state.empty() ? std::filesystem::path{} : options_.state.parent_path());
+    if (DebugLogManager::instance().set_enabled(want, log_dir, reason))
+    {
+        debug_log_active_ = want;
+        debug_stats_ = {};
+        last_debug_heartbeat_ = Clock::now();
+        if (want)
+            dump_debug_snapshot("运行时开启");
+    }
+}
+
+void Host::Impl::dump_debug_snapshot(const char* stage) noexcept
+{
+    auto& log = DebugLogManager::instance();
+    if (!log.is_enabled())
+        return;
+    const int cur_char = wallpaper_ ? nekomote_wallpaper_current_character(wallpaper_) : -1;
+    std::string char_name_str = "<none>";
+    if (wallpaper_)
+    {
+        if (const char* cn = nekomote_wallpaper_current_character_name(wallpaper_); cn && *cn)
+            char_name_str = cn;
+    }
+    const int cur_bg = wallpaper_ ? nekomote_wallpaper_current_background(wallpaper_) : -1;
+    std::string bg_name_str = "<none>";
+    if (wallpaper_ && cur_bg >= 0)
+    {
+        if (const char* bn = nekomote_wallpaper_background_name(wallpaper_, cur_bg); bn && *bn)
+            bg_name_str = bn;
+    }
+    const int fps_cfg = wallpaper_ ? nekomote_wallpaper_fps_limit(wallpaper_) : -1;
+    const int paused = wallpaper_ ? nekomote_wallpaper_paused(wallpaper_) : 0;
+    const int muted = wallpaper_ ? nekomote_wallpaper_muted(wallpaper_) : 0;
+    const float vol = wallpaper_ ? nekomote_wallpaper_volume(wallpaper_) : 0.0f;
+    const int ui_open = wallpaper_ ? nekomote_wallpaper_ui_open(wallpaper_) : 0;
+
+    log.logf("snapshot",
+             "stage=%s version=%s pid=%lu mode=%s backend=%s output=%s(%dx%d+%d+%d@%dHz) gpu=%s",
+             stage ? stage : "state", nekomote_version(),
+             static_cast<unsigned long>(::GetCurrentProcessId()),
+             options_.mode == HostMode::mascot ? "mascot" : "wallpaper",
+             options_.backend == Backend::vulkan ? "vulkan" : "opengl", output_.name.c_str(),
+             width_, height_, output_.x, output_.y, output_.refresh_hz,
+             options_.gpu.empty() ? "<auto>" : options_.gpu.c_str());
+    log.logf("snapshot",
+             "char=[%d]%s bg=[%d]%s fps_limit=%d paused=%d muted=%d vol=%.2f ui_open=%d "
+             "occluded=%d session_unavail=%d chars_total=%d bgs_total=%d",
+             cur_char, char_name_str.c_str(), cur_bg, bg_name_str.c_str(), fps_cfg, paused, muted,
+             static_cast<double>(vol), ui_open, output_occluded_ ? 1 : 0,
+             session_unavailable_ ? 1 : 0,
+             wallpaper_ ? nekomote_wallpaper_character_count(wallpaper_) : 0,
+             wallpaper_ ? nekomote_wallpaper_background_count(wallpaper_) : 0);
+    for (std::size_t i = 0; i < cached_outputs_.size(); ++i)
+    {
+        const auto& o = cached_outputs_[i];
+        log.logf("snapshot", "display[%u]=%s %dx%d+%d+%d@%dHz primary=%d",
+                 static_cast<unsigned>(i), o.name.c_str(), o.width, o.height, o.x, o.y,
+                 o.refresh_hz, o.primary ? 1 : 0);
+    }
+    for (std::size_t i = 0; i < cached_gpus_.size(); ++i)
+    {
+        const auto& g = cached_gpus_[i];
+        log.logf("snapshot", "gpu[%u]=%s name=%s", static_cast<unsigned>(i), g.selector.c_str(),
+                 g.name.c_str());
+    }
+    last_bg_index_ = cur_bg;
+}
+
+void Host::Impl::maybe_log_debug_heartbeat(int effective_fps) noexcept
+{
+    if (!debug_log_active_)
+        return;
+    const auto now = Clock::now();
+    if (last_debug_heartbeat_.time_since_epoch().count() == 0)
+    {
+        last_debug_heartbeat_ = now;
+        return;
+    }
+    const double elapsed = std::chrono::duration<double>(now - last_debug_heartbeat_).count();
+    if (elapsed < 5.0)
+        return;
+
+    const double actual_fps = static_cast<double>(debug_stats_.ticks) / elapsed;
+    double mem_mb = 0.0;
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (::K32GetProcessMemoryInfo(::GetCurrentProcess(), &pmc, sizeof(pmc)))
+        mem_mb = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+    const int audio_st = wallpaper_ ? static_cast<int>(nekomote_wallpaper_audio_state(wallpaper_))
+                                    : 0;
+    const int audio_err = wallpaper_ ? nekomote_wallpaper_audio_error(wallpaper_) : 0;
+
+    DebugLogManager::instance().logf(
+        "perf",
+        "fps=%.1f target=%d ticks=%llu bg=%llu char=%llu char_off=%llu gear2=%llu "
+        "ui=(%llu,%llu,%llu) ui_off=%llu skip=%llu mem=%.1fMB audio=%d(err=%d) "
+        "occluded=%d movesize=%d",
+        actual_fps, effective_fps, static_cast<unsigned long long>(debug_stats_.ticks),
+        static_cast<unsigned long long>(debug_stats_.bg_dirty),
+        static_cast<unsigned long long>(debug_stats_.char_dirty),
+        static_cast<unsigned long long>(debug_stats_.char_offset_only),
+        static_cast<unsigned long long>(debug_stats_.gear2_frames),
+        static_cast<unsigned long long>(debug_stats_.ui_dirty[0]),
+        static_cast<unsigned long long>(debug_stats_.ui_dirty[1]),
+        static_cast<unsigned long long>(debug_stats_.ui_dirty[2]),
+        static_cast<unsigned long long>(debug_stats_.ui_offset_only),
+        static_cast<unsigned long long>(debug_stats_.skipped), mem_mb, audio_st, audio_err,
+        output_occluded_ ? 1 : 0,
+        external_movesize_active_.load(std::memory_order_relaxed) ? 1 : 0);
+
+    debug_stats_ = {};
+    last_debug_heartbeat_ = now;
+}
+
 void Host::Impl::poll_ui_hardware_requests()
 {
     if (!wallpaper_)
         return;
+    sync_debug_logging("用户在设置面板切换");
+    if (debug_log_active_)
+    {
+        const int cur_bg = nekomote_wallpaper_current_background(wallpaper_);
+        if (cur_bg != last_bg_index_)
+        {
+            const char* bg_name =
+                cur_bg >= 0 ? nekomote_wallpaper_background_name(wallpaper_, cur_bg) : "<none>";
+            DebugLogManager::instance().logf("event", "背景变更: [%d] %s", cur_bg,
+                                             (bg_name && *bg_name) ? bg_name : "<none>");
+            last_bg_index_ = cur_bg;
+        }
+    }
     if (nekomote_wallpaper_poll_exit_request(wallpaper_) != 0)
     {
+        DebugLogManager::instance().logf("event", "用户通过控制面板触发退出程序");
         closed_ = true;
         return;
     }
@@ -3481,6 +3668,12 @@ void Host::Impl::render()
     {
         last_character_index_ = cur_char;
         update_tray_tooltip();
+        if (debug_log_active_)
+        {
+            const char* cname = nekomote_wallpaper_current_character_name(wallpaper_);
+            DebugLogManager::instance().logf("event", "角色切换完成: [%d] %s", cur_char,
+                                             (cname && *cname) ? cname : "<none>");
+        }
     }
     const bool paused = nekomote_wallpaper_paused(wallpaper_) != 0;
     if (paused && options_.capture.empty() && !nekomote_wallpaper_needs_render(wallpaper_))
@@ -3515,6 +3708,33 @@ void Host::Impl::render()
                                                    force_vk_layer_refresh_ ? 1 : 0, &plan),
               "prepare layered Vulkan wallpaper");
         force_vk_layer_refresh_ = false;
+
+        if (debug_log_active_)
+        {
+            ++debug_stats_.ticks;
+            if (plan.frame_dirty == 0)
+            {
+                ++debug_stats_.skipped;
+            }
+            else
+            {
+                if (plan.bg_dirty != 0)
+                    ++debug_stats_.bg_dirty;
+                if (plan.char_dirty != 0)
+                    ++debug_stats_.char_dirty;
+                else if (plan.char_offset_dirty != 0)
+                    ++debug_stats_.char_offset_only;
+                if (plan.char_drag_mode != 0)
+                    ++debug_stats_.gear2_frames;
+                for (int32_t k = 0; k < NEKOMOTE_VK_UI_LAYER_COUNT; ++k)
+                {
+                    if (plan.ui_layers[k].content_dirty != 0)
+                        ++debug_stats_.ui_dirty[static_cast<std::size_t>(k)];
+                    else if (plan.ui_layers[k].offset_dirty != 0)
+                        ++debug_stats_.ui_offset_only;
+                }
+            }
+        }
 
         if (plan.frame_dirty != 0)
         {
@@ -3653,6 +3873,8 @@ void Host::Impl::render()
         if (effective_fps == 0 || effective_fps > 30)
             effective_fps = 30;
     }
+    if (debug_log_active_)
+        maybe_log_debug_heartbeat(effective_fps);
     if (effective_fps > 0)
     {
         const auto period = std::chrono::duration_cast<Clock::duration>(

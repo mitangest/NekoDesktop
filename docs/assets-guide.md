@@ -12,29 +12,30 @@
 
 ```text
 assets/
+├── names.json                              # 推荐：统一外置中文名称配置（角色分组名、全部角色变体、静态与动态背景中文名）
 ├── icons/
 │   └── toggle.png                          # 控制面板浮动入口图标 & 系统托盘自定义图标 (RGBA PNG)
 │
 ├── characters/
-│   ├── characters.json                     # 可选：全局角色中文显示名称字典
-│   └── <角色分组ID>/                        # 如 chocola, vanilla, azuki, coconut, maple, cinnamon, milk, fraise
+│   ├── characters.json                     # 可选兼容：旧版全局角色名称字典（优先级低于 assets/names.json）
+│   └── <角色分组ID>/                        # 如 chocola, vanilla, azuki, coconut, maple, cinnamon, milk, fraise 或任意自定义分组
 │       ├── audio/                          # 该角色分组共享的语音包（供各服装变体按相对路径引用）
 │       │   ├── voice_001.flac
 │       │   └── ...
 │       └── <服装变体ID>/                    # 如 casual, maid, wintermaid 等（目录名不可为 audio）
 │           ├── model.nkm                   # 必需：编译后的二进制模型容器（含网格、时间轴与变形器）
 │           ├── session.nks.json            # 必需：交互会话定义（待机动作、视线参数、触摸椭圆与语音反应）
-│           ├── meta.json                   # 可选：变体元数据（中文显示名、底部截断线 cutoff_y、排序、隐藏标记）
+│           ├── meta.json                   # 可选：变体元数据（底部截断线 cutoff_y、排序、隐藏标记、备选显示名）
 │           └── textures/                   # 模型引用的 RGBA PNG 图集纹理（路径与 model.nkm 记录一致）
 │               └── atlas_00.png
 │
 └── backgrounds/
-    ├── background.json                     # 可选：静态背景中文显示名称字典
+    ├── background.json                     # 可选兼容：旧版静态背景名称字典（优先级低于 assets/names.json）
     ├── room_day.png                        # 静态背景图片（支持 .png / .PNG）
     └── dynamic/                            # 可选：按现实系统时间自动切换的分时段动态背景
-        ├── background.json                 # 可选：动态背景组中文显示名称字典
+        ├── background.json                 # 可选兼容：旧版动态背景组名称字典（优先级低于 assets/names.json）
         └── <动态背景组ID>/
-            ├── meta.json                   # 时段切分配置（HH:MM -> 对应 PNG 文件名）
+            ├── config.json                 # 时段切分配置（HH:MM -> 对应 PNG 文件名与淡入时长）
             ├── morning.png
             ├── dusk.png
             └── night.png
@@ -42,23 +43,41 @@ assets/
 
 ---
 
-## 2. 元数据 JSON 格式规范
+## 2. 元数据与中文名称配置规范
 
-### 2.1 角色分组标题映射
+### 2.1 统一外置中文名称配置文件 `assets/names.json`（推荐）
 
-内置角色分组会自动映射为简体中文标题（定义于 `src/application/catalog.cpp`）：
+全部角色分组标题、角色变体名、静态背景名与动态背景名现已外置至根目录单个配置文件 `assets/names.json`（自动兼容 Windows 记事本带 UTF-8 BOM 的保存格式）：
 
-| 目录名 (`<角色分组ID>`) | 面板显示分组名 |
-| :--- | :--- |
-| `chocola` | 巧克力 |
-| `vanilla` | 香草 |
-| `azuki` | 红豆 |
-| `coconut` | 椰子 |
-| `maple` | 枫 |
-| `cinnamon` | 桂 |
-| `milk` | 牛奶 |
-| `fraise` | 草莓 |
-| 其他自定义目录名 | 直接显示该目录名 |
+```json
+{
+  "version": 1,
+  "character_groups": {
+    "chocola": "巧克力",
+    "vanilla": "香草",
+    "shigure": "时雨"
+  },
+  "characters": {
+    "chocola/maid": "女仆·原版",
+    "shigure/kimono": "和服·原版"
+  },
+  "backgrounds": {
+    "BG_24A.png": "巧克力与香子兰卧室",
+    "my_custom_room": "自定义房间"
+  },
+  "dynamic_backgrounds": {
+    "BG_01": "La Soleil 初版正门"
+  }
+}
+```
+
+- **新增任意角色分组无需重新编译程序**：在 `character_groups` 添加 `"<目录名>": "<中文分组名>"` 即可立即在侧边栏显示自定义中文分组标题。
+- **静态背景键名同时支持带扩展名与不带扩展名**：如 `"my_room.png"` 与 `"my_room"` 均可自动匹配 `backgrounds/my_room.png`。
+- **名称查找优先级（100% 向下兼容旧资源包）**：
+  - 角色分组名：`assets/names.json["character_groups"]` → `assets/characters/groups.json` → 内置 8 位默认角色名 → 原始目录名；
+  - 角色变体名：`assets/names.json["characters"]` → `characters/<分组>/<变体>/meta.json["display_name"]` → `assets/characters/characters.json` → 原始变体 ID；
+  - 静态背景名：`assets/names.json["backgrounds"]` → `assets/backgrounds/background.json` → 原始文件名；
+  - 动态背景名：`assets/names.json["dynamic_backgrounds"]` → `assets/names.json["backgrounds"]` → `assets/backgrounds/dynamic/background.json` → 原始目录名。
 
 ### 2.2 角色变体 `meta.json`（位于 `characters/<分组>/<变体>/meta.json`）
 
@@ -71,45 +90,26 @@ assets/
 }
 ```
 
-- `display_name`：支持直接填简体中文字符串（如 `"日常便服"`），也完全兼容多语言对象格式 `{"zh-CN": "日常便服", "ja": "..."}`（引擎按 `zh-CN` → `zh-TW` → `en` → `ja` 优先级自动提取）。
+- `display_name`（可选）：当 `assets/names.json` 未定义该角色名称时作为备选显示名，支持直接填简体中文字符串或 `{"zh-CN": "..."}` 多语言对象。
 - `cutoff_y`（可选浮点数）：半身立绘底部裁剪基准线坐标，开启“适配屏幕”时用于将角色下沿自然贴合屏幕底部。
 - `order`（可选整数，默认 `0`）：同一角色分组内的菜单排列顺序，数值越小越靠前。
 - `hidden`（可选布尔值，默认 `false`）：设为 `true` 时在侧边栏菜单中隐藏该变体。
 
-### 2.3 全局角色名称字典 `characters/characters.json`（可选）
+### 2.3 静态与动态背景配置
 
-当某个变体未在自身 `meta.json` 中指定 `display_name` 时，会回退查找 `characters/characters.json`：
-
-```json
-{
-  "chocola/maid": "女仆装",
-  "vanilla/casual": {
-    "zh-CN": "休闲服"
-  }
-}
-```
-
-### 2.4 静态与动态背景配置
-
-1. **静态背景名称字典**（`backgrounds/background.json`，键名为带扩展名的文件名）：
+1. **新增静态背景**：将 `.png` 图片放入 `assets/backgrounds/`，在 `assets/names.json` 的 `"backgrounds"` 中添加一行 `"文件名.png": "中文名称"`（或省略 `.png`），重启即生效。
+2. **新增分时段动态背景**（`backgrounds/dynamic/<组名>/config.json`）：
+   引擎每帧检查系统本地时间，跨入新时段时自动平滑淡入下一张背景图，并在 `assets/names.json` 的 `"dynamic_backgrounds"` 中配置中文名：
    ```json
    {
-     "bakery_front.png": "蛋糕店正门",
-     "living_room.png": "客厅"
-   }
-   ```
-2. **分时段动态背景**（`backgrounds/dynamic/<组名>/meta.json`）：
-   引擎每帧检查系统本地时间，跨入新时段时自动平滑淡入下一张背景图：
-   ```json
-   {
+     "transition_seconds": 1.8,
      "phases": [
-       { "start": "06:00", "file": "morning.png" },
-       { "start": "16:30", "file": "sunset.png" },
-       { "start": "19:00", "file": "night.png" }
+       { "start": "06:00", "image": "morning.png" },
+       { "start": "16:30", "image": "sunset.png" },
+       { "start": "19:00", "image": "night.png" }
      ]
    }
    ```
-   动态背景组的中文名称可在 `backgrounds/dynamic/background.json` 中按 `<组名>` 配置。
 
 ---
 

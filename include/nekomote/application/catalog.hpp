@@ -123,6 +123,7 @@ struct WallpaperConfig
     float background_fade_seconds{1.0f};
     std::string preferred_output{};
     std::string preferred_gpu{};
+    bool debug_log{false};
     static WallpaperConfig load(const std::filesystem::path& path);
     void save(const std::filesystem::path& path) const;
 };
