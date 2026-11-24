@@ -396,3 +396,88 @@ TEST_CASE("Metadata stripping drops auxiliary chunks and keeps pixels identical"
     REQUIRE_FALSE(nekomote::asset_io::strip_png_metadata(source, output2).empty());
     REQUIRE_FALSE(std::filesystem::exists(output2));
 }
+
+TEST_CASE("BC7 container encodes cropped straight-alpha atlases, builds occupancy grid, and rejects corruption",
+          "[image][bc7]")
+{
+    TemporaryPng png_tmp;
+    const auto bc7_path =
+        std::filesystem::path(png_tmp.path).replace_extension(".bc7");
+    struct CleanupBc7
+    {
+        std::filesystem::path p;
+        ~CleanupBc7()
+        {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } cleanup{bc7_path};
+
+    // 构造 64x64 图集：仅中间 [16..40)x[12..36) 含渐变色与半透明边界，外圈完全全零透明。
+    nekomote::ImageRgba8 img;
+    img.width = 64;
+    img.height = 64;
+    img.pixels.assign(64u * 64u * 4u, 0u);
+    for (int y = 12; y < 36; ++y)
+    {
+        for (int x = 16; x < 40; ++x)
+        {
+            const std::size_t idx = static_cast<std::size_t>(y * 64 + x) * 4u;
+            img.pixels[idx + 0] = static_cast<std::uint8_t>(40 + (x - 16) * 8);
+            img.pixels[idx + 1] = static_cast<std::uint8_t>(80 + (y - 12) * 6);
+            img.pixels[idx + 2] = 200u;
+            img.pixels[idx + 3] = static_cast<std::uint8_t>((x == 16 || x == 39) ? 96 : 255);
+        }
+    }
+    REQUIRE(nekomote::asset_io::write_png(png_tmp.path, img).empty());
+    REQUIRE(nekomote::asset_io::encode_png_to_bc7(png_tmp.path, bc7_path, true, 2).empty());
+
+    const auto loaded = nekomote::asset_io::load_bc7(bc7_path);
+    REQUIRE(loaded.ok);
+    REQUIRE(loaded.region.source_width == 64);
+    REQUIRE(loaded.region.source_height == 64);
+    REQUIRE((loaded.image.width % 4) == 0);
+    REQUIRE((loaded.image.height % 4) == 0);
+    REQUIRE(loaded.image.width < 64);
+    REQUIRE(loaded.image.height < 64);
+    REQUIRE(loaded.alpha_grid.valid());
+    // 远离中心的角落 [0..8)x[0..8) 应被判定为全透明可剔除，中心区域应保留。
+    REQUIRE_FALSE(loaded.alpha_grid.any_alpha_in_texel_rect(0.0f, 0.0f, 6.0f, 6.0f));
+    REQUIRE(loaded.alpha_grid.any_alpha_in_texel_rect(20.0f, 16.0f, 28.0f, 24.0f));
+
+    const auto decoded = nekomote::asset_io::decode_bc7_to_rgba8(loaded.image);
+    REQUIRE(decoded.width == loaded.image.width);
+    REQUIRE(decoded.height == loaded.image.height);
+    double mse = 0.0;
+    int count = 0;
+    for (int y = 0; y < decoded.height; ++y)
+    {
+        for (int x = 0; x < decoded.width; ++x)
+        {
+            const int sx = loaded.region.left + x;
+            const int sy = loaded.region.top + y;
+            const auto* a = &decoded.pixels[static_cast<std::size_t>(y * decoded.width + x) * 4u];
+            const auto* b = &img.pixels[static_cast<std::size_t>(sy * 64 + sx) * 4u];
+            for (int c = 0; c < 4; ++c)
+            {
+                const double d = static_cast<double>(a[c]) - static_cast<double>(b[c]);
+                mse += d * d;
+                ++count;
+            }
+        }
+    }
+    mse /= static_cast<double>(count);
+    REQUIRE(mse < 4.0); // 高保真 BC7（PSNR > 42 dB）
+
+    // 翻转任意载荷字节后 CRC32 校验必须拦截损坏文件
+    {
+        std::fstream fs_corrupt(bc7_path, std::ios::in | std::ios::out | std::ios::binary);
+        fs_corrupt.seekg(-1, std::ios::end);
+        char last_byte = 0;
+        fs_corrupt.read(&last_byte, 1);
+        last_byte = static_cast<char>(last_byte ^ 0x5Au);
+        fs_corrupt.seekp(-1, std::ios::end);
+        fs_corrupt.write(&last_byte, 1);
+    }
+    REQUIRE_FALSE(nekomote::asset_io::load_bc7(bc7_path).ok);
+}

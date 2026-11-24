@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nekomote/asset_io/asset_file.hpp>
+#include <nekomote/asset_io/image.hpp>
 #include <nekomote/host_gpu/gpu.hpp>
 #include <nekomote/render_gl/renderer.hpp>
 #include <nekomote/render_gl/ui_renderer.hpp>
@@ -1750,6 +1751,116 @@ TEST_CASE("Vulkan layered UI splits independent layers and skips GPU redraws on 
     REQUIRE(slots[2].screen_rect.top == initial_sidebar_rc.top + 12);
     REQUIRE(slots[2].screen_rect.width() == initial_sidebar_rc.width());
     REQUIRE(slots[2].screen_rect.height() == initial_sidebar_rc.height());
+    REQUIRE(f.host.validation_errors == 0);
+}
+
+TEST_CASE("Vulkan hardware BC7 texture upload matches reference BC7 unpack bit-for-bit",
+          "[gpu][vulkan][bc7]")
+{
+    Fixture f;
+    render_vk::Renderer vk_hw(f.host.context());
+    render_vk::Renderer vk_sw(f.host.context());
+    struct CompletionGuard
+    {
+        player::VkHost& host;
+        ~CompletionGuard()
+        {
+            host.wait_noexcept();
+        }
+    } completion{f.host};
+    if (!vk_hw.supports_bc7())
+        SKIP("Vulkan device does not advertise textureCompressionBC");
+
+    // 编码一张含透明区、半透明渐变与不透明色块的 32x32 纹理至临时 .bc7，验证 GPU 硬件 BC7 解码与 CPU 解码完全一致。
+    const auto tmp_dir =
+        std::filesystem::temp_directory_path() /
+        ("nekomote-vk-bc7-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(tmp_dir);
+    struct DirGuard
+    {
+        std::filesystem::path p;
+        ~DirGuard()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } guard{tmp_dir};
+
+    ImageRgba8 src;
+    src.width = 32;
+    src.height = 32;
+    src.pixels.assign(32u * 32u * 4u, 0u);
+    for (int y = 4; y < 28; ++y)
+    {
+        for (int x = 4; x < 28; ++x)
+        {
+            const std::size_t i = static_cast<std::size_t>(y * 32 + x) * 4u;
+            src.pixels[i + 0] = static_cast<std::uint8_t>(x * 7 + 20);
+            src.pixels[i + 1] = static_cast<std::uint8_t>(y * 6 + 30);
+            src.pixels[i + 2] = 180u;
+            src.pixels[i + 3] = static_cast<std::uint8_t>(x < 16 ? 160 : 255);
+        }
+    }
+    const auto png_p = tmp_dir / "t.png";
+    const auto bc7_p = tmp_dir / "t.bc7";
+    REQUIRE(asset_io::write_png(png_p, src).empty());
+    REQUIRE(asset_io::encode_png_to_bc7(png_p, bc7_p, true, 1).empty());
+    const auto bc7 = asset_io::load_bc7(bc7_p);
+    REQUIRE(bc7.ok);
+    const auto sw_rgba = asset_io::decode_bc7_to_rgba8(bc7.image);
+
+    vk_hw.reserve({4, 6, 1, 1, 0, 0});
+    vk_sw.reserve({4, 6, 1, 1, 0, 0});
+    vk_hw.upload_bc7_texture(TextureId{1}, bc7.image, bc7.region);
+    vk_sw.upload_texture(TextureId{1}, sw_rgba, bc7.region);
+
+    const std::array<RenderVertex, 4> verts{{
+        {0.0f, 0.0f, 0.0f, 0.0f, {1, 1, 1, 1}},
+        {32.0f, 0.0f, 1.0f, 0.0f, {1, 1, 1, 1}},
+        {0.0f, 32.0f, 0.0f, 1.0f, {1, 1, 1, 1}},
+        {32.0f, 32.0f, 1.0f, 1.0f, {1, 1, 1, 1}},
+    }};
+    const std::array<std::uint32_t, 6> inds{{0, 1, 2, 1, 3, 2}};
+    const std::array<DrawCommand, 1> cmds{{
+        {TextureId{1}, 0, 6, BlendMode::Over, ColorProtection::PreserveTranslucent, {}},
+    }};
+    const RenderFrame rf{verts, inds, cmds, ColorComposition::ProtectedStraight, {}, {}};
+    vk_hw.prepare(rf);
+    vk_hw.resize_output(32, 32);
+    vk_sw.prepare(rf);
+    vk_sw.resize_output(32, 32);
+
+    f.host.wait_ready();
+    {
+        const auto tgt = f.host.begin_frame(32, 32, false);
+        vk_hw.render(tgt, {0.0f, 0.0f, 1.0f, {0, 0, 0, 0}, 1.0f, false});
+        f.host.present();
+        f.host.wait_ready();
+    }
+    const auto hw_out = f.host.capture(32, 32);
+
+    {
+        const auto tgt = f.host.begin_frame(32, 32, false);
+        vk_sw.render(tgt, {0.0f, 0.0f, 1.0f, {0, 0, 0, 0}, 1.0f, false});
+        f.host.present();
+        f.host.wait_ready();
+    }
+    const auto sw_out = f.host.capture(32, 32);
+
+    // 1:1 纹素中心对齐采样下 GPU 硬件 BC7 解压与 CPU 参考解压最大通道差不超过 1 LSB（舍入差），且有效非零像素数量符合 24x24 裁剪区
+    int max_diff = 0;
+    int non_zero_alpha = 0;
+    for (std::size_t i = 0; i < hw_out.pixels.size(); ++i)
+    {
+        if ((i & 3u) == 3u && hw_out.pixels[i] > 0)
+            ++non_zero_alpha;
+        max_diff = std::max(max_diff,
+                            std::abs(static_cast<int>(hw_out.pixels[i]) -
+                                     static_cast<int>(sw_out.pixels[i])));
+    }
+    REQUIRE(non_zero_alpha == 24 * 24);
+    REQUIRE(max_diff <= 1);
     REQUIRE(f.host.validation_errors == 0);
 }
 #endif

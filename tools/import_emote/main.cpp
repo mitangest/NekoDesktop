@@ -1,14 +1,19 @@
 // Offline structural importer and current asset bundle compiler.
 
+#include <nekomote/application/catalog.hpp>
 #include <nekomote/asset_io/asset_file.hpp>
+#include <nekomote/asset_io/image.hpp>
 #include <nekomote/asset_io/import_emote.hpp>
+#include <nekomote/runtime/geometry_scene.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,9 +25,14 @@ using Json = nlohmann::json;
 
 void print_usage()
 {
-    std::fprintf(stderr, "usage: nekomote_import <model.json> <model.resx.json> "
-                         "--output <new-dir> [--resource-root <dir>]\n");
-    std::fprintf(stderr, "       nekomote_import migrate-layout --assets <assets_dir>\n");
+    std::fprintf(
+        stderr,
+        "usage: nekomote_import <model.json> <model.resx.json> --output <new-dir> "
+        "[--resource-root <dir>] [--bc7] [--auto-session] [--auto-cutoff]\n"
+        "       nekomote_import <model.json> <model.resx.json> --assets <assets_dir> "
+        "--category <cat_id> [--category-title <中文名>] --character <char_id> "
+        "[--character-title <中文名>] [--variant <var_id>] [--display-name <显示名>]\n"
+        "       nekomote_import migrate-layout --assets <assets_dir>\n");
 }
 
 // One display name per supported language. Keep the language keys and group
@@ -429,7 +439,12 @@ int main(int argc, char** argv)
     opts.json_path = argv[1];
     opts.resx_path = argv[2];
     opts.resource_root = opts.json_path.parent_path();
-    std::filesystem::path output, audit_report;
+    std::filesystem::path output, audit_report, assets_root;
+    std::string category_id, category_title, character_id, character_title, variant_id,
+        display_name;
+    bool use_bc7 = false;
+    bool auto_session = false;
+    bool auto_cutoff = false;
 
     for (int i = 3; i < argc; ++i)
     {
@@ -457,12 +472,69 @@ int main(int argc, char** argv)
         {
             opts.resource_root = argv[++i];
         }
+        else if (a == "--assets" && i + 1 < argc)
+        {
+            assets_root = argv[++i];
+        }
+        else if (a == "--category" && i + 1 < argc)
+        {
+            category_id = argv[++i];
+        }
+        else if (a == "--category-title" && i + 1 < argc)
+        {
+            category_title = argv[++i];
+        }
+        else if (a == "--character" && i + 1 < argc)
+        {
+            character_id = argv[++i];
+        }
+        else if (a == "--character-title" && i + 1 < argc)
+        {
+            character_title = argv[++i];
+        }
+        else if (a == "--variant" && i + 1 < argc)
+        {
+            variant_id = argv[++i];
+        }
+        else if (a == "--display-name" && i + 1 < argc)
+        {
+            display_name = argv[++i];
+        }
+        else if (a == "--bc7")
+        {
+            use_bc7 = true;
+        }
+        else if (a == "--auto-session")
+        {
+            auto_session = true;
+        }
+        else if (a == "--auto-cutoff")
+        {
+            auto_cutoff = true;
+        }
         else
         {
             std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
             print_usage();
             return 1;
         }
+    }
+
+    if (!assets_root.empty())
+    {
+        if (category_id.empty() || character_id.empty() || !output.empty())
+        {
+            std::fprintf(stderr,
+                         "--assets mode requires --category <id> and --character <id> (without --output)\n");
+            print_usage();
+            return 1;
+        }
+        output = assets_root / "characters" / category_id / character_id;
+        if (!variant_id.empty())
+            output /= variant_id;
+        use_bc7 = true;
+        auto_session = true;
+        auto_cutoff = true;
     }
 
     if (output.empty() && audit_report.empty())
@@ -536,5 +608,132 @@ int main(int argc, char** argv)
     const auto errors = nekomote::asset_io::write_bundle(result, opts.resource_root, output);
     for (const auto& e : errors)
         std::fprintf(stderr, "error: %s\n", e.c_str());
-    return errors.empty() ? 0 : 2;
+    if (!errors.empty())
+        return 2;
+
+    if (use_bc7)
+    {
+        const fs::path tex_dir = output / "textures";
+        if (fs::exists(tex_dir))
+        {
+            for (const auto& entry : fs::directory_iterator(tex_dir))
+            {
+                if (!entry.is_regular_file() || entry.path().extension() != ".png")
+                    continue;
+                fs::path bc7_dst = entry.path();
+                bc7_dst.replace_extension(".bc7");
+                const std::string bc7_err =
+                    nekomote::asset_io::encode_png_to_bc7(entry.path(), bc7_dst, true);
+                if (!bc7_err.empty())
+                {
+                    std::fprintf(stderr, "BC7 encode failed: %s\n", bc7_err.c_str());
+                    return 2;
+                }
+                std::error_code rm_ec;
+                fs::remove(entry.path(), rm_ec);
+            }
+        }
+    }
+
+    if (auto_cutoff)
+    {
+        auto compiled = nekomote::runtime::compile_geometry_scene(result.asset);
+        if (compiled.scene)
+        {
+            nekomote::runtime::GeometryInstance inst(*compiled.scene);
+            if (inst.evaluate() && inst.build_frame())
+            {
+                const auto frame = inst.frame();
+                float max_y = -std::numeric_limits<float>::infinity();
+                for (const auto& v : frame.vertices)
+                    max_y = std::max(max_y, v.y);
+                if (std::isfinite(max_y) && max_y > 0.0f)
+                {
+                    Json meta = Json::object();
+                    meta["cutoff_y"] = std::floor(max_y);
+                    if (!display_name.empty())
+                        meta["display_name"] = display_name;
+                    std::ofstream mf(output / "meta.json", std::ios::binary | std::ios::trunc);
+                    mf << meta.dump(2) << '\n';
+                }
+            }
+        }
+    }
+
+    if (auto_session && !fs::exists(output / "session.nks.json"))
+    {
+        std::string idle_tl;
+        for (const auto& tl : result.asset.timelines)
+        {
+            if (tl.label.find("waiting") != std::string::npos ||
+                tl.label.find("idle") != std::string::npos ||
+                tl.label.find("待機") != std::string::npos)
+            {
+                idle_tl = tl.label;
+                break;
+            }
+        }
+        if (idle_tl.empty() && !result.asset.timelines.empty())
+            idle_tl = result.asset.timelines.front().label;
+
+        Json sess = {
+            {"schema", "nekomote.session"},
+            {"version", 1},
+            {"session",
+             {{"model", character_id.empty() ? output.filename().string() : character_id},
+              {"idle_timeline", idle_tl},
+              {"talk_max", 5.0},
+              {"interaction",
+               {{"eye", nullptr},
+                {"regions",
+                 {{"bust", nullptr},
+                  {"eye", nullptr},
+                  {"face", nullptr},
+                  {"head", nullptr},
+                  {"pant", nullptr}}}}},
+              {"reactions", Json::array()}}}};
+        std::ofstream sf(output / "session.nks.json", std::ios::binary | std::ios::trunc);
+        sf << sess.dump(2) << '\n';
+    }
+
+    if (!assets_root.empty())
+    {
+        const fs::path names_path = assets_root / "names.json";
+        Json names_json = Json::object();
+        if (fs::exists(names_path))
+        {
+            std::ifstream nf(names_path, std::ios::binary);
+            try
+            {
+                nf >> names_json;
+            }
+            catch (...)
+            {
+                names_json = Json::object();
+            }
+        }
+        names_json["version"] = 2;
+        names_json["assets_version"] = nekomote::application::kEngineVersion;
+        if (!names_json.contains("categories") || !names_json["categories"].is_object())
+            names_json["categories"] = Json::object();
+        auto& cat = names_json["categories"][category_id];
+        if (!cat.is_object())
+            cat = Json::object();
+        if (!category_title.empty())
+            cat["title"] = category_title;
+        else if (!cat.contains("title"))
+            cat["title"] = category_id;
+        if (!character_title.empty())
+            cat["character_groups"][character_id] = character_title;
+        if (!display_name.empty())
+        {
+            const std::string key =
+                variant_id.empty() ? character_id : (character_id + "/" + variant_id);
+            cat["characters"][key] = display_name;
+        }
+        std::ofstream wf(names_path, std::ios::binary | std::ios::trunc);
+        wf << names_json.dump(2) << '\n';
+    }
+
+    return 0;
 }

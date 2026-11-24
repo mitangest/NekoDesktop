@@ -101,6 +101,7 @@ class PlaybackInstance
     ~PlaybackInstance();
     PlaybackInstance(const PlaybackInstance&) = delete;
     PlaybackInstance& operator=(const PlaybackInstance&) = delete;
+    void set_texture_alpha_grid(TextureId id, AlphaOccupancyGrid grid);
     PlaybackStatus transition(ParamId id, float target, float frames = 0,
                               float easing = 0) noexcept;
     PlaybackStatus transition_difference(VariableSourceId source, ParamId id, float target,

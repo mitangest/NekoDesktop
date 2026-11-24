@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -18,9 +19,26 @@ namespace
 using namespace nekomote::application;
 namespace fs = std::filesystem;
 
+fs::path test_assets_root()
+{
+    if (const char* env = std::getenv("NEKOMOTE_TEST_ASSETS_DIR"); env && *env)
+        return fs::path(env);
+    return fs::path("assets");
+}
+
+fs::path test_character_dir(const char* rel)
+{
+    const fs::path root = test_assets_root();
+    const fs::path categorized = root / "characters" / "nekopara" / rel;
+    if (fs::exists(categorized / "model.nkm"))
+        return categorized;
+    return root / "characters" / rel;
+}
+
 bool assets_available()
 {
-    return fs::exists("assets/characters/coconut/casual/model.nkm");
+    const fs::path dir = test_character_dir("coconut/casual");
+    return fs::exists(dir / "model.nkm") && fs::exists(dir / "session.nks.json");
 }
 struct LayoutFixture
 {
@@ -178,7 +196,7 @@ TEST_CASE("Controller drives physics during a held drag without accumulating its
 TEST_CASE("Controller short click reacts on release but long hold does not react",
           "[controller][pointer][integration]")
 {
-    const fs::path directory = "assets/characters/chocola/date-a";
+    const fs::path directory = test_character_dir("chocola/date-a");
     if (!fs::exists(directory / "model.nkm") || !fs::exists(directory / "session.nks.json"))
         SKIP("chocola/date-a assets are unavailable");
     WallpaperController c;
@@ -274,7 +292,7 @@ TEST_CASE("Controller wheel zoom keeps the model point under the pointer", "[con
 TEST_CASE("Controller character transform reset restores its first fitted state",
           "[controller][integration][fit]")
 {
-    const fs::path directory = "assets/characters/chocola/date-a";
+    const fs::path directory = test_character_dir("chocola/date-a");
     if (!fs::exists(directory / "model.nkm") || !fs::exists(directory / "session.nks.json"))
         SKIP("chocola/date-a assets are unavailable");
 
@@ -377,7 +395,7 @@ TEST_CASE("Controller repeat switch request ignored while pending", "[controller
     if (!assets_available())
         SKIP("coconut/casual assets are unavailable");
     WallpaperController c;
-    REQUIRE(c.scan_assets("assets"));
+    REQUIRE(c.scan_assets(test_assets_root()));
     const int count = static_cast<int>(c.catalog().characters.size());
     REQUIRE(count > 1);
     ControllerConfig cfg;
@@ -411,7 +429,7 @@ TEST_CASE("Controller reject candidate retains current", "[controller][integrati
     if (!assets_available())
         SKIP("coconut/casual assets are unavailable");
     WallpaperController c;
-    REQUIRE(c.scan_assets("assets"));
+    REQUIRE(c.scan_assets(test_assets_root()));
     const int count = static_cast<int>(c.catalog().characters.size());
     REQUIRE(count > 1);
     ControllerConfig cfg;
@@ -445,7 +463,7 @@ TEST_CASE("Controller confirm candidate switches", "[controller][integration]")
     if (!assets_available())
         SKIP("coconut/casual assets are unavailable");
     WallpaperController c;
-    REQUIRE(c.scan_assets("assets"));
+    REQUIRE(c.scan_assets(test_assets_root()));
     const int count = static_cast<int>(c.catalog().characters.size());
     REQUIRE(count > 1);
     ControllerConfig cfg;
@@ -561,7 +579,7 @@ TEST_CASE("Controller character fade advances with playback time", "[controller]
     if (!assets_available())
         SKIP("coconut/casual assets are unavailable");
     WallpaperController c;
-    REQUIRE(c.scan_assets("assets"));
+    REQUIRE(c.scan_assets(test_assets_root()));
     ControllerConfig cfg;
     cfg.seed = 1;
     cfg.mute = true;
@@ -597,7 +615,7 @@ TEST_CASE("Controller clear_previous", "[controller][integration]")
     if (!assets_available())
         SKIP("coconut/casual assets are unavailable");
     WallpaperController c;
-    REQUIRE(c.scan_assets("assets"));
+    REQUIRE(c.scan_assets(test_assets_root()));
     ControllerConfig cfg;
     cfg.seed = 1;
     cfg.mute = true;
@@ -630,7 +648,7 @@ TEST_CASE("Controller clear_previous", "[controller][integration]")
 TEST_CASE("Controller rejects an invalid CPU candidate without changing live error state",
           "[controller][integration]")
 {
-    const fs::path directory = "assets/characters/chocola/date-a";
+    const fs::path directory = test_character_dir("chocola/date-a");
     if (!fs::exists(directory / "model.nkm") || !fs::exists(directory / "session.nks.json"))
         SKIP("chocola/date-a assets are unavailable");
     WallpaperController controller;
@@ -928,6 +946,82 @@ TEST_CASE("Catalog loads unified external assets/names.json with BOM tolerance a
     const auto* bg_dyn = catalog.find_background("BG_DYN");
     REQUIRE(bg_dyn != nullptr);
     REQUIRE(bg_dyn->display_name == "测试动态场景");
+
+    fs::remove_all(root);
+}
+
+TEST_CASE("Catalog enforces assets_version 0.9.0 and migrates legacy panel names into categories",
+          "[catalog][version]")
+{
+    const auto root = fs::temp_directory_path() / "nekomote_cat_version_test";
+    fs::remove_all(root);
+    fs::create_directories(root / "characters" / "nekopara" / "vanilla" / "pajama");
+    fs::create_directories(root / "backgrounds" / "nekopara");
+    std::ofstream(root / "characters" / "nekopara" / "vanilla" / "pajama" / "model.nkm").put('x');
+    std::ofstream(root / "characters" / "nekopara" / "vanilla" / "pajama" / "session.nks.json")
+        .put('x');
+    std::ofstream(root / "backgrounds" / "nekopara" / "BG_07A.bc7").put('x');
+
+    // 1. 版本不匹配时（例如 0.8.0 vs 0.9.0）拒绝加载并返回明确诊断
+    {
+        std::ofstream f(root / "names.json");
+        f << R"({"version":2,"assets_version":"0.8.0","categories":{"nekopara":{"title":"nekopara"}}})";
+    }
+    {
+        WallpaperController ctrl;
+        REQUIRE_FALSE(ctrl.scan_assets(root));
+        REQUIRE_FALSE(ctrl.catalog().version_error.empty());
+    }
+
+    // 2. v2 配置缺失 assets_version 时同样拒绝
+    {
+        std::ofstream f(root / "names.json");
+        f << R"({"version":2,"categories":{"nekopara":{"title":"nekopara"}}})";
+    }
+    {
+        WallpaperController ctrl;
+        REQUIRE_FALSE(ctrl.scan_assets(root));
+        REQUIRE_FALSE(ctrl.catalog().version_error.empty());
+    }
+
+    // 3. 版本匹配 0.9.0 时正常加载，且兼容旧版不带大类前缀的查询
+    {
+        std::ofstream f(root / "names.json");
+        f << R"({
+  "version": 2,
+  "assets_version": "0.9.0",
+  "categories": {
+    "nekopara": {
+      "title": "nekopara",
+      "character_groups": { "vanilla": "香草" },
+      "characters": { "vanilla/pajama": "睡衣·原版" },
+      "backgrounds": { "BG_07A": "八景岛水族馆广场" }
+    }
+  }
+})";
+    }
+    {
+        WallpaperController ctrl;
+        REQUIRE(ctrl.scan_assets(root));
+        const auto& cat = ctrl.catalog();
+        REQUIRE(cat.version_error.empty());
+        REQUIRE(cat.assets_version == "0.9.0");
+        REQUIRE(cat.character_categories.size() == 1);
+        REQUIRE(cat.character_categories[0].id == "nekopara");
+        REQUIRE(cat.character_categories[0].title == "nekopara");
+
+        const auto* full_ch = cat.find_character("nekopara/vanilla/pajama");
+        const auto* leg_ch = cat.find_character("vanilla/pajama");
+        REQUIRE(full_ch != nullptr);
+        REQUIRE(full_ch == leg_ch);
+        REQUIRE(full_ch->display_name == "睡衣·原版");
+
+        const auto* full_bg = cat.find_background("nekopara/BG_07A");
+        const auto* leg_bg = cat.find_background("BG_07A");
+        REQUIRE(full_bg != nullptr);
+        REQUIRE(full_bg == leg_bg);
+        REQUIRE(full_bg->display_name == "八景岛水族馆广场");
+    }
 
     fs::remove_all(root);
 }

@@ -33,10 +33,10 @@ namespace
 
 constexpr std::uint64_t kGpuWaitNs = 5'000'000'000ULL;
 constexpr std::size_t kBgSlotCount = 2;
-constexpr std::size_t kCharSlotCount = 4;
+constexpr std::size_t kCharSlotCount = 2;
 constexpr std::size_t kUiSlotCount = 2;
 constexpr std::size_t kUiLayerCount = NEKOMOTE_VK_UI_LAYER_COUNT;
-constexpr std::size_t kCharSwapBufferCount = 3;
+constexpr std::size_t kCharSwapBufferCount = 2;
 constexpr std::size_t kDirtyHistoryCount = kCharSwapBufferCount - 1;
 
 int align_up_32(int v) noexcept
@@ -427,6 +427,7 @@ struct DCompVkPresenter::Impl
 
     IDXGISwapChain1* char_swapchain = nullptr;
     IDXGISwapChain1* retired_char_swapchain = nullptr;
+    HANDLE char_latency_waitable = nullptr;
     int char_swap_w = 0;
     int char_swap_h = 0;
     int char_swap_left = 0;
@@ -868,6 +869,8 @@ struct DCompVkPresenter::Impl
                                      present_rects[0].top == 0 &&
                                      present_rects[0].right == full_rc.right &&
                                      present_rects[0].bottom == full_rc.bottom);
+                                if (char_latency_waitable)
+                                    (void)::WaitForSingleObject(char_latency_waitable, 4U);
                                 HRESULT phr = S_OK;
                                 if (full_present)
                                 {
@@ -1221,6 +1224,11 @@ struct DCompVkPresenter::Impl
         wait_d3d_idle();
         for (auto& s : char_slots)
             destroy_single_slot(s);
+        if (char_latency_waitable)
+        {
+            ::CloseHandle(char_latency_waitable);
+            char_latency_waitable = nullptr;
+        }
         safe_release(retired_char_swapchain);
         if (keep_retired_visual && char_visual_attached && char_swapchain)
         {
@@ -1576,10 +1584,28 @@ struct DCompVkPresenter::Impl
         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         scd.AlphaMode =
             opaque_char_backdrop ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED;
-        scd.Flags = 0U;
+        scd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
-        const HRESULT hr = dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr,
-                                                                       &char_swapchain);
+        HRESULT hr = dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr,
+                                                                 &char_swapchain);
+        if (FAILED(hr) || !char_swapchain)
+        {
+            scd.Flags = 0U;
+            hr = dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr,
+                                                             &char_swapchain);
+        }
+        else
+        {
+            IDXGISwapChain2* sc2 = nullptr;
+            if (SUCCEEDED(char_swapchain->QueryInterface(__uuidof(IDXGISwapChain2),
+                                                         reinterpret_cast<void**>(&sc2))) &&
+                sc2)
+            {
+                (void)sc2->SetMaximumFrameLatency(1U);
+                char_latency_waitable = sc2->GetFrameLatencyWaitableObject();
+                safe_release(sc2);
+            }
+        }
         if (FAILED(hr) || !char_swapchain)
         {
             std::fprintf(stderr, "[dcomp_vk] CreateSwapChainForComposition(char) failed: 0x%08lx\n",
@@ -2014,6 +2040,11 @@ void DCompVkPresenter::init(HWND hwnd, std::string_view pci_selector, bool trans
         f12.pNext = &f13;
         f12.timelineSemaphore = VK_TRUE;
 
+        VkPhysicalDeviceFeatures supported_feats{};
+        vkGetPhysicalDeviceFeatures(p.physical_device, &supported_feats);
+        VkPhysicalDeviceFeatures enabled_feats{};
+        enabled_feats.textureCompressionBC = supported_feats.textureCompressionBC;
+
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &f12;
@@ -2021,6 +2052,7 @@ void DCompVkPresenter::init(HWND hwnd, std::string_view pci_selector, bool trans
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<std::uint32_t>(dexts.size());
         dci.ppEnabledExtensionNames = dexts.empty() ? nullptr : dexts.data();
+        dci.pEnabledFeatures = &enabled_feats;
         if (vkCreateDevice(p.physical_device, &dci, nullptr, &p.device) != VK_SUCCESS)
             throw std::runtime_error("cannot create Vulkan logical device");
 

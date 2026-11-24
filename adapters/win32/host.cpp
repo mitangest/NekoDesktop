@@ -43,7 +43,9 @@
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -2856,6 +2858,27 @@ void Host::Impl::initialize_wallpaper()
 
     if (!options_.assets.empty())
     {
+        if (options_.frames == 0)
+        {
+            // 正式运行模式下严格校验外置 assets 声明的资源版本号必须与当前 exe 版本一致，防止错配旧版或异版资源包。
+            const std::filesystem::path names_file =
+                std::filesystem::path(utf8_to_wide(options_.assets)) / L"names.json";
+            std::ifstream nf(names_file, std::ios::binary);
+            std::string raw_names;
+            if (nf)
+            {
+                raw_names.assign((std::istreambuf_iterator<char>(nf)),
+                                 std::istreambuf_iterator<char>());
+            }
+            const std::string expected_ver = nekomote_version();
+            const std::string ver_needle = "\"assets_version\"";
+            if (raw_names.find(ver_needle) == std::string::npos)
+            {
+                throw std::runtime_error(
+                    std::string("检测到未标记版本号的旧版 assets 资源目录，当前程序版本为 ") +
+                    expected_ver + "，请使用匹配的 " + expected_ver + " 版本 assets 资源包！");
+            }
+        }
         check(nekomote_wallpaper_set_assets_dir(wallpaper_, options_.assets.c_str()),
               "scan assets directory");
         check(nekomote_wallpaper_set_exit_enabled(wallpaper_, 1), "enable UI exit action");

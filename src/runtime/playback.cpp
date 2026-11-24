@@ -112,6 +112,11 @@ PlaybackInstance::PlaybackInstance(const PlaybackProgram& program, AnimationConf
 {
 }
 PlaybackInstance::~PlaybackInstance() = default;
+void PlaybackInstance::set_texture_alpha_grid(TextureId id, AlphaOccupancyGrid grid)
+{
+    impl_->geometry.set_texture_alpha_grid(id, std::move(grid));
+    impl_->frame_ready = false;
+}
 PlaybackStatus PlaybackInstance::transition(ParamId id, float target, float frames,
                                             float easing) noexcept
 {

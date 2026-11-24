@@ -262,6 +262,10 @@ bool read_png(const std::filesystem::path& path, PngReader& reader, ImageResult&
     return true;
 }
 } // namespace
+std::pmr::memory_resource* decoded_pixel_memory_resource() noexcept
+{
+    return &kDecodedPixels;
+}
 DecodedImageRgba8::DecodedImageRgba8() : pixels(&kDecodedPixels)
 {
 }

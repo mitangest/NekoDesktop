@@ -112,6 +112,7 @@ class SessionInstance
     ~SessionInstance();
     SessionInstance(const SessionInstance&) = delete;
     SessionInstance& operator=(const SessionInstance&) = delete;
+    void set_texture_alpha_grid(TextureId id, AlphaOccupancyGrid grid);
     SessionStatus start() noexcept;
     SessionStatus set_origin(Vec2 origin) noexcept;
     SessionStatus drag_origin(Vec2 origin) noexcept;

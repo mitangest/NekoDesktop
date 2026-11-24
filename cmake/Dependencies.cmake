@@ -147,6 +147,26 @@ else()
     endfunction()
     nekomote_fetch_flac()
 
+    # --- bc7enc / bc7decomp (MIT / public domain single-file BC7 codec) -------------
+    FetchContent_Declare(
+        bc7enc
+        GIT_REPOSITORY https://github.com/richgel999/bc7enc.git
+        GIT_TAG        f66c2e489b07138f2673a2fb3d27c1aa1d565c48
+        SOURCE_SUBDIR  _nekomote_manual_)
+    FetchContent_MakeAvailable(bc7enc)
+    add_library(nekomote_bc7decomp_vendored STATIC "${bc7enc_SOURCE_DIR}/bc7decomp.cpp")
+    set_target_properties(nekomote_bc7decomp_vendored PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(nekomote_bc7decomp_vendored SYSTEM PUBLIC "${bc7enc_SOURCE_DIR}")
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(nekomote_bc7decomp_vendored PRIVATE -w -O3)
+    endif()
+    add_library(nekomote_bc7enc_vendored STATIC "${bc7enc_SOURCE_DIR}/bc7enc.c")
+    set_target_properties(nekomote_bc7enc_vendored PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(nekomote_bc7enc_vendored SYSTEM PUBLIC "${bc7enc_SOURCE_DIR}")
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(nekomote_bc7enc_vendored PRIVATE -w -O3)
+    endif()
+
     # --- Catch2 (test framework) -----------------------------------------------------
     FetchContent_Declare(
         Catch2

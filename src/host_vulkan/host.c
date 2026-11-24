@@ -753,6 +753,11 @@ int vk_host_c_create_device(VkHostC* h)
     features13.synchronization2 = VK_TRUE;
     features13.dynamicRendering = VK_TRUE;
     features13.shaderDemoteToHelperInvocation = VK_TRUE;
+    VkPhysicalDeviceFeatures supported_features = {0};
+    vkGetPhysicalDeviceFeatures(h->physical_device, &supported_features);
+    VkPhysicalDeviceFeatures enabled_features = {0};
+    enabled_features.textureCompressionBC = supported_features.textureCompressionBC;
+
     VkDeviceCreateInfo info = {0};
     info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     info.pNext = &features13;
@@ -760,6 +765,7 @@ int vk_host_c_create_device(VkHostC* h)
     info.pQueueCreateInfos = &queue;
     info.enabledExtensionCount = enabled_ext_count;
     info.ppEnabledExtensionNames = enabled_exts;
+    info.pEnabledFeatures = &enabled_features;
     VK_CHECK(vkCreateDevice(h->physical_device, &info, NULL, &h->device), "create device");
     vkGetDeviceQueue(h->device, h->graphics_family, 0, &h->graphics_queue);
     h->memory_priority = 0.75f;

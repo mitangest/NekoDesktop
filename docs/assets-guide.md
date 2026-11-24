@@ -12,61 +12,71 @@
 
 ```text
 assets/
-├── names.json                              # 推荐：统一外置中文名称配置（角色分组名、全部角色变体、静态与动态背景中文名）
+├── names.json                              # 统一外置中文名与版本防呆配置（version: 2, assets_version: "0.9.0"）
 ├── icons/
 │   └── toggle.png                          # 控制面板浮动入口图标 & 系统托盘自定义图标 (RGBA PNG)
 │
 ├── characters/
-│   ├── characters.json                     # 可选兼容：旧版全局角色名称字典（优先级低于 assets/names.json）
-│   └── <角色分组ID>/                        # 如 chocola, vanilla, azuki, coconut, maple, cinnamon, milk, fraise 或任意自定义分组
-│       ├── audio/                          # 该角色分组共享的语音包（供各服装变体按相对路径引用）
-│       │   ├── voice_001.flac
-│       │   └── ...
-│       └── <服装变体ID>/                    # 如 casual, maid, wintermaid 等（目录名不可为 audio）
-│           ├── model.nkm                   # 必需：编译后的二进制模型容器（含网格、时间轴与变形器）
-│           ├── session.nks.json            # 必需：交互会话定义（待机动作、视线参数、触摸椭圆与语音反应）
-│           ├── meta.json                   # 可选：变体元数据（底部截断线 cutoff_y、排序、隐藏标记、备选显示名）
-│           └── textures/                   # 模型引用的 RGBA PNG 图集纹理（路径与 model.nkm 记录一致）
-│               └── atlas_00.png
+│   └── <大类ID>/                            # 如 nekopara，或任意新增的自制模型大类（如 custom）
+│       ├── names.json                      # 可选：该大类独立的局部名称配置
+│       ├── <角色分组ID>/                    # 多服装角色分组（如 chocola, vanilla）
+│       │   ├── audio/                      # 角色共享语音包（*.flac）
+│       │   └── <服装变体ID>/                # 如 casual, maid 等
+│       │       ├── model.nkm               # 必需：二进制模型容器
+│       │       ├── session.nks.json        # 必需：交互会话定义
+│       │       ├── meta.json               # 可选：cutoff_y、排序、隐藏标记、备选显示名
+│       │       └── textures/               # 硬件 BC7 图集（0.bc7，亦兼容 0.png）
+│       │           └── 0.bc7
+│       └── <单套模型ID>/                    # 亦支持无多套服装的单层自制模型直接置于大类下
+│           ├── model.nkm
+│           ├── session.nks.json
+│           └── textures/0.bc7
 │
 └── backgrounds/
-    ├── background.json                     # 可选兼容：旧版静态背景名称字典（优先级低于 assets/names.json）
-    ├── room_day.png                        # 静态背景图片（支持 .png / .PNG）
-    └── dynamic/                            # 可选：按现实系统时间自动切换的分时段动态背景
-        ├── background.json                 # 可选兼容：旧版动态背景组名称字典（优先级低于 assets/names.json）
-        └── <动态背景组ID>/
-            ├── config.json                 # 时段切分配置（HH:MM -> 对应 PNG 文件名与淡入时长）
-            ├── morning.png
-            ├── dusk.png
-            └── night.png
+    └── <大类ID>/                            # 如 nekopara，支持与任意角色跨大类混搭
+        ├── *.bc7                           # 静态背景（支持 .bc7 与 .png）
+        └── dynamic/                        # 按现实系统时间自动切换的分时段动态背景
+            └── <动态背景组ID>/
+                ├── config.json             # 时段切分配置（HH:MM -> 对应 .bc7 / .png 文件名）
+                └── *.bc7
 ```
 
 ---
 
 ## 2. 元数据与中文名称配置规范
 
-### 2.1 统一外置中文名称配置文件 `assets/names.json`（推荐）
+### 2.1 统一外置中文名称配置文件 `assets/names.json`（v2 大类架构）
 
-全部角色分组标题、角色变体名、静态背景名与动态背景名现已外置至根目录单个配置文件 `assets/names.json`（自动兼容 Windows 记事本带 UTF-8 BOM 的保存格式）：
+全部大类标题、角色分组标题、角色变体名、静态背景名与动态背景名集中配置于 `assets/names.json`，并通过 `assets_version` 与当前 `NekoMote.exe` 版本（`0.9.0`）严格绑定：
 
 ```json
 {
-  "version": 1,
-  "character_groups": {
-    "chocola": "巧克力",
-    "vanilla": "香草",
-    "shigure": "时雨"
-  },
-  "characters": {
-    "chocola/maid": "女仆·原版",
-    "shigure/kimono": "和服·原版"
-  },
-  "backgrounds": {
-    "BG_24A.png": "巧克力与香子兰卧室",
-    "my_custom_room": "自定义房间"
-  },
-  "dynamic_backgrounds": {
-    "BG_01": "La Soleil 初版正门"
+  "version": 2,
+  "assets_version": "0.9.0",
+  "categories": {
+    "nekopara": {
+      "title": "nekopara",
+      "character_groups": {
+        "chocola": "巧克力",
+        "vanilla": "香草"
+      },
+      "characters": {
+        "chocola/maid": "女仆·原版",
+        "vanilla/pajama": "睡衣·原版"
+      },
+      "backgrounds": {
+        "BG_24A": "巧克力与香子兰卧室"
+      },
+      "dynamic_backgrounds": {
+        "BG_01": "La Soleil 初版正门"
+      }
+    },
+    "custom": {
+      "title": "自制模型",
+      "characters": {
+        "my_avatar": "看板娘一号"
+      }
+    }
   }
 }
 ```

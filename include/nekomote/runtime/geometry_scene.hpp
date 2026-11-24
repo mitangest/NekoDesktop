@@ -1,5 +1,6 @@
 #pragma once
 
+#include <nekomote/image.hpp>
 #include <nekomote/math.hpp>
 #include <nekomote/model/asset.hpp>
 #include <nekomote/render_frame.hpp>
@@ -140,6 +141,7 @@ class GeometryInstance
     GeometryInstance(const GeometryInstance&) = delete;
     GeometryInstance& operator=(const GeometryInstance&) = delete;
     const GeometryScene& scene() const noexcept;
+    void set_texture_alpha_grid(TextureId id, AlphaOccupancyGrid grid);
     GeometryStatus set_parameter(ParamId id, float value) noexcept;
     // Model placement, in model units (Y down), participates in Float32 parent
     // matrix accumulation. Rendering view/projection remains a separate step.

@@ -98,6 +98,14 @@ class BackendRenderer
             vk_->reserve({c.vertices, c.indices, c.commands, c.textures, c.mask_commands, c.masks});
 #endif
     }
+    bool supports_bc7() const noexcept
+    {
+#if defined(NEKOMOTE_HAS_VULKAN)
+        if (vk_)
+            return vk_->supports_bc7();
+#endif
+        return false;
+    }
     void upload_texture(TextureId id, ImageViewRgba8 image, TextureRegion region = {})
     {
         if (gl_)
@@ -106,6 +114,21 @@ class BackendRenderer
         if (vk_)
             vk_->upload_texture(id, image, region);
 #endif
+    }
+    void upload_bc7_texture(TextureId id, Bc7ImageView image, TextureRegion region = {})
+    {
+#if defined(NEKOMOTE_HAS_VULKAN)
+        if (vk_)
+        {
+            vk_->upload_bc7_texture(id, image, region);
+            return;
+        }
+#else
+        (void)id;
+        (void)image;
+        (void)region;
+#endif
+        throw std::runtime_error("BC7 native upload requires Vulkan backend");
     }
     void prepare(RenderFrame frame)
     {

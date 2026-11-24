@@ -100,7 +100,9 @@ class Renderer
     void begin_upload_batch();
     void end_upload_batch();
     void abort_upload_batch() noexcept;
+    [[nodiscard]] bool supports_bc7() const noexcept;
     void upload_texture(TextureId id, ImageViewRgba8 image, TextureRegion region = {});
+    void upload_bc7_texture(TextureId id, Bc7ImageView image, TextureRegion region = {});
     void prepare(RenderFrame frame);
     // Explicit resource-retirement boundary after a successful prepare, before
     // render. Keeps textures referenced by normal or mask commands in that

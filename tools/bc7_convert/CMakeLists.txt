@@ -1,0 +1,6 @@
+add_executable(nekomote_bc7_convert main.cpp)
+target_link_libraries(nekomote_bc7_convert PRIVATE nekomote::importer nlohmann_json::nlohmann_json nekomote_warnings)
+if(MINGW)
+    target_link_options(nekomote_bc7_convert PRIVATE -static $<$<CONFIG:Release>:-s>)
+endif()
+install(TARGETS nekomote_bc7_convert RUNTIME DESTINATION bin COMPONENT runtime)

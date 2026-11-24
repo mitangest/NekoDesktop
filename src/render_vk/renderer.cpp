@@ -44,7 +44,9 @@ enum PipelineIndex
     kStraightOver,
     kProtectionPass,
     kMultiply,
-    kMaskWrite,
+    kMaskWriteR,
+    kMaskWriteG,
+    kMaskWriteB,
     kBlit,
     kPipelineCount
 };
@@ -110,7 +112,10 @@ VkDescriptorSetLayout create_descriptor_set_layout(VkDevice device)
 VkPipeline create_pipeline(VkDevice device, VkFormat color_format, VkPipelineLayout layout,
                            VkShaderModule vert, VkShaderModule frag, VkBlendFactor src_factor,
                            VkBlendFactor dst_factor, VkBlendFactor src_alpha,
-                           VkBlendFactor dst_alpha, bool no_vertex_input)
+                           VkBlendFactor dst_alpha, bool no_vertex_input,
+                           VkColorComponentFlags write_mask =
+                               VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                               VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)
 {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -192,8 +197,7 @@ VkPipeline create_pipeline(VkDevice device, VkFormat color_format, VkPipelineLay
     attachment.srcAlphaBlendFactor = src_alpha;
     attachment.dstAlphaBlendFactor = dst_alpha;
     attachment.alphaBlendOp = VK_BLEND_OP_ADD;
-    attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    attachment.colorWriteMask = write_mask;
 
     VkPipelineColorBlendStateCreateInfo blend{};
     blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -319,6 +323,36 @@ Clip expand_clip(Clip rect, int pad, Clip limit) noexcept
     return {x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
 }
 
+bool clips_overlap(Clip a, Clip b) noexcept
+{
+    if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0)
+        return false;
+    return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height &&
+           b.y < a.y + a.height;
+}
+
+Clip union_clip(Clip a, Clip b) noexcept
+{
+    if (a.width <= 0 || a.height <= 0)
+        return b;
+    if (b.width <= 0 || b.height <= 0)
+        return a;
+    const int x0 = std::min(a.x, b.x);
+    const int y0 = std::min(a.y, b.y);
+    const int x1 = std::max(a.x + a.width, b.x + b.width);
+    const int y1 = std::max(a.y + a.height, b.y + b.height);
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+struct ScheduledMask
+{
+    MaskId id{};
+    int channel{1}; // 0=R, 1=G, 2=B
+    Clip cmd_clip{};
+    Clip mask_clipped{};
+    Clip mask_area{};
+};
+
 int floor_power_two(int value) noexcept
 {
     int result = 1;
@@ -342,6 +376,7 @@ struct Renderer::Impl
         VkShaderModule blit_vert{VK_NULL_HANDLE}, blit_frag{VK_NULL_HANDLE};
         VkSampler sampler{VK_NULL_HANDLE}, atlas_sampler{VK_NULL_HANDLE};
         std::uint32_t max_texture_size{0};
+        bool bc7_supported{false};
         std::string device_name;
         ~Pipelines();
     };
@@ -362,6 +397,7 @@ struct Renderer::Impl
         TextureId id;
         Image image;
         std::array<float, 4> texel_transform;
+        bool normalized_sampler{false};
     };
     std::vector<Texture> textures;
     std::vector<DrawCommand> commands, mask_commands;
@@ -370,6 +406,8 @@ struct Renderer::Impl
     std::vector<std::uint8_t> span_seen_scratch;
     std::vector<MaskDefinition> masks;
     std::vector<MaskBounds> mask_bounds;
+    std::vector<ScheduledMask> scheduled_masks;
+    std::vector<int> command_mask_slots;
     Bounds frame_bounds{};
     std::size_t vertex_capacity{0}, index_capacity{0}, command_capacity{0}, texture_capacity{0};
     std::size_t mask_command_capacity{0}, mask_capacity{0};
@@ -480,6 +518,44 @@ struct Renderer::Impl
             end_one_time_commands(ctx.device, ctx.graphics_queue, upload_pool, upload_commands);
         return result;
     }
+
+    Image upload_bc7_image(Bc7ImageView bc7)
+    {
+        if (!shared->bc7_supported)
+            throw std::runtime_error("BC7 texture compression is unsupported on this Vulkan device");
+        if (bc7.width <= 0 || bc7.height <= 0 || (bc7.width % 4) != 0 || (bc7.height % 4) != 0 ||
+            static_cast<std::uint32_t>(bc7.width) > shared->max_texture_size ||
+            static_cast<std::uint32_t>(bc7.height) > shared->max_texture_size)
+            throw std::runtime_error("invalid or unsupported BC7 texture dimensions");
+        const std::size_t expected_bytes =
+            static_cast<std::size_t>(bc7.width / 4) * static_cast<std::size_t>(bc7.height / 4) * 16u;
+        if (bc7.blocks.size() != expected_bytes)
+            throw std::runtime_error("BC7 block byte count disagrees with dimensions");
+
+        auto staging = create_mapped_buffer(ctx.device, ctx.physical_device, bc7.blocks.size(),
+                                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        std::memcpy(staging.mapped_data, bc7.blocks.data(), bc7.blocks.size());
+        auto result = create_image(ctx.device, ctx.physical_device, bc7.width, bc7.height,
+                                   VK_FORMAT_BC7_UNORM_BLOCK,
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        const VkCommandBuffer upload_commands =
+            batch_cmd ? batch_cmd : begin_one_time_commands(ctx.device, upload_pool);
+        record_image_barrier(upload_commands, result.handle, VK_IMAGE_LAYOUT_UNDEFINED,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {static_cast<std::uint32_t>(bc7.width),
+                            static_cast<std::uint32_t>(bc7.height), 1};
+        vkCmdCopyBufferToImage(upload_commands, staging.handle, result.handle,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        record_image_barrier(upload_commands, result.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (batch_cmd)
+            batch_staging.push_back(std::move(staging));
+        else
+            end_one_time_commands(ctx.device, ctx.graphics_queue, upload_pool, upload_commands);
+        return result;
+    }
 };
 
 Renderer::Impl::Pipelines::~Pipelines()
@@ -519,6 +595,20 @@ Renderer::Renderer(const DeviceContext& ctx)
     vkGetPhysicalDeviceProperties(ctx.physical_device, &props);
     p.shared->device_name = props.deviceName;
     p.shared->max_texture_size = props.limits.maxImageDimension2D;
+    VkPhysicalDeviceFeatures pd_feats{};
+    vkGetPhysicalDeviceFeatures(ctx.physical_device, &pd_feats);
+    if (pd_feats.textureCompressionBC == VK_TRUE)
+    {
+        VkFormatProperties bc7_props{};
+        vkGetPhysicalDeviceFormatProperties(ctx.physical_device, VK_FORMAT_BC7_UNORM_BLOCK,
+                                            &bc7_props);
+        constexpr VkFormatFeatureFlags kBc7Features =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        p.shared->bc7_supported =
+            (bc7_props.optimalTilingFeatures & kBc7Features) == kBc7Features;
+    }
     const VkFormatFeatureFlags mask_features =
         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
@@ -562,10 +652,18 @@ Renderer::Renderer(const DeviceContext& ctx)
         ctx.device, VK_FORMAT_R8G8B8A8_UNORM, p.shared->pipeline_layout, p.shared->model_vert,
         p.shared->model_frag, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
         VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, false);
-    p.shared->pipelines[kMaskWrite] = create_pipeline(
+    p.shared->pipelines[kMaskWriteR] = create_pipeline(
         ctx.device, p.shared->mask_format, p.shared->pipeline_layout, p.shared->model_vert,
         p.shared->model_frag, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
-        VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, false);
+        VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, false, VK_COLOR_COMPONENT_R_BIT);
+    p.shared->pipelines[kMaskWriteG] = create_pipeline(
+        ctx.device, p.shared->mask_format, p.shared->pipeline_layout, p.shared->model_vert,
+        p.shared->model_frag, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+        VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, false, VK_COLOR_COMPONENT_G_BIT);
+    p.shared->pipelines[kMaskWriteB] = create_pipeline(
+        ctx.device, p.shared->mask_format, p.shared->pipeline_layout, p.shared->model_vert,
+        p.shared->model_frag, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+        VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, false, VK_COLOR_COMPONENT_B_BIT);
     p.shared->pipelines[kBlit] = create_pipeline(
         ctx.device, ctx.color_format, p.shared->blit_pipeline_layout, p.shared->blit_vert,
         p.shared->blit_frag, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
@@ -656,6 +754,11 @@ void Renderer::abort_upload_batch() noexcept
     impl_->abort_batch();
 }
 
+bool Renderer::supports_bc7() const noexcept
+{
+    return impl_ && impl_->shared && impl_->shared->bc7_supported;
+}
+
 void Renderer::upload_texture(TextureId id, ImageViewRgba8 image, TextureRegion region)
 {
     auto& p = *impl_;
@@ -666,7 +769,23 @@ void Renderer::upload_texture(TextureId id, ImageViewRgba8 image, TextureRegion 
     Impl::Texture texture;
     texture.id = id;
     texture.texel_transform = region.texel_transform(image.width, image.height);
+    texture.normalized_sampler = false;
     texture.image = p.upload_image(image);
+    p.textures.push_back(std::move(texture));
+}
+
+void Renderer::upload_bc7_texture(TextureId id, Bc7ImageView image, TextureRegion region)
+{
+    auto& p = *impl_;
+    if (!id.valid() || p.find_texture(id) || p.textures.size() >= p.texture_capacity)
+        throw std::runtime_error("invalid, duplicate or excessive texture ID");
+    if (!region.valid_for_bc7(image.width, image.height))
+        throw std::runtime_error("invalid BC7 texture crop region");
+    Impl::Texture texture;
+    texture.id = id;
+    texture.texel_transform = region.normalized_transform(image.width, image.height);
+    texture.normalized_sampler = true;
+    texture.image = p.upload_bc7_image(image);
     p.textures.push_back(std::move(texture));
 }
 
@@ -1021,23 +1140,15 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
         return;
     }
 
-    if (straight)
+    const auto bind_geometry = [&]()
     {
-        record_image_barrier(cmd, p.color_target.handle, p.color_layout,
-                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        p.color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        begin_area(p.color_target.view, target.width, target.height, char_clip, true, {}, false);
-    }
-    else
-        begin_area(target.image_view, target.width, target.height, full,
-                   contents == TargetContents::Clear, view.clear, true);
-
-    if (p.vbo.handle && p.ebo.handle)
-    {
-        const VkDeviceSize offset = 0;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &p.vbo.handle, &offset);
-        vkCmdBindIndexBuffer(cmd, p.ebo.handle, 0, VK_INDEX_TYPE_UINT32);
-    }
+        if (p.vbo.handle && p.ebo.handle)
+        {
+            const VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &p.vbo.handle, &offset);
+            vkCmdBindIndexBuffer(cmd, p.ebo.handle, 0, VK_INDEX_TYPE_UINT32);
+        }
+    };
     PushConstants pc{};
     pc.output_size[0] = static_cast<float>(target.width);
     pc.output_size[1] = static_cast<float>(target.height);
@@ -1056,10 +1167,6 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc),
                            &pc);
     };
-    // The scratch attachment survives ordinary draws, but another mask overwrites it.
-    // Keep this cache local: every render must observe fresh geometry and view bounds.
-    MaskId scratch_mask{};
-    Clip scratch_clip{};
     VkPipeline current_pipeline = VK_NULL_HANDLE;
     const auto bind_pipeline = [&](VkPipeline pipe)
     {
@@ -1069,45 +1176,143 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
             current_pipeline = pipe;
         }
     };
-    for (std::size_t cmd_idx = 0; cmd_idx < p.commands.size(); ++cmd_idx)
+
+    if (!straight)
     {
-        const auto& command = p.commands[cmd_idx];
-        if (!command.index_count)
-            continue;
-        if (command.mask.valid())
+        begin_area(target.image_view, target.width, target.height, full,
+                   contents == TargetContents::Clear, view.clear, true);
+        bind_geometry();
+        pc.mask_write = 0;
+        pc.use_mask = 0;
+        pc.protection_pass = 0;
+        pc.premultiply = 1;
+        for (std::size_t cmd_idx = 0; cmd_idx < p.commands.size(); ++cmd_idx)
         {
+            const auto& command = p.commands[cmd_idx];
+            if (!command.index_count)
+                continue;
+            set_scissor(char_clip);
+            const auto tex_idx = p.command_textures[cmd_idx];
+            if (tex_idx >= p.textures.size())
+                throw std::runtime_error("prepared draw texture is unavailable");
+            const auto& texture = p.textures[tex_idx];
+            pc.atlas_texels = texture.texel_transform;
+            p.push_descriptors(cmd, p.shared->pipeline_layout, texture.image.view, p.dummy.view,
+                               texture.normalized_sampler ? p.shared->sampler
+                                                          : p.shared->atlas_sampler);
+            bind_pipeline(p.shared->pipelines[kPremultipliedOver]);
+            push();
+            vkCmdDrawIndexed(cmd, command.index_count, 1, command.first_index, 0, 0);
+        }
+        vkCmdEndRendering(cmd);
+        return;
+    }
+
+    // 借鉴 Live2D CubismClippingManager：将帧内不交或最多 3 路空间重叠蒙版批量打包至 5-bit R5G5B5 三个独立通道，
+    // 在进入主颜色渲染通道前一次性完成全部蒙版预渲染，彻底消除帧中反复打断动态渲染通道与图像内存屏障。
+    const Clip mask_full{0, 0, p.mask_target.width, p.mask_target.height};
+    const auto scaled_mask_coord = [](int value, int size, int original)
+    { return static_cast<int>(static_cast<std::int64_t>(value) * size / original); };
+
+    p.command_mask_slots.assign(p.commands.size(), -1);
+    std::size_t batch_start = 0;
+    bool color_cleared = false;
+    while (batch_start < p.commands.size())
+    {
+        p.scheduled_masks.clear();
+        Clip union_mask_area{};
+        std::size_t batch_end = batch_start;
+        for (; batch_end < p.commands.size(); ++batch_end)
+        {
+            const auto& command = p.commands[batch_end];
+            if (!command.index_count || !command.mask.valid())
+                continue;
+
+            int existing_slot = -1;
+            for (std::size_t s = 0; s < p.scheduled_masks.size(); ++s)
+            {
+                if (p.scheduled_masks[s].id == command.mask)
+                {
+                    existing_slot = static_cast<int>(s);
+                    break;
+                }
+            }
+            if (existing_slot >= 0)
+            {
+                p.command_mask_slots[batch_end] = existing_slot;
+                continue;
+            }
+
             const auto& bounds = p.mask_bounds[command.mask.value - 1];
             const Clip cmd_clip = intersect(
                 intersect(clip(bounds.source, target, view), clip(bounds.content, target, view)),
                 char_clip);
             if (cmd_clip.width <= 0 || cmd_clip.height <= 0)
+            {
+                p.command_mask_slots[batch_end] = -2;
                 continue;
-            // Internal framebuffer rows follow GL's lower-left arithmetic.
-            const auto scaled = [](int value, int size, int original)
-            { return static_cast<int>(static_cast<std::int64_t>(value) * size / original); };
-            const Clip mask_scissor{scaled(cmd_clip.x, p.mask_target.width, target.width),
-                                    scaled(cmd_clip.y, p.mask_target.height, target.height),
-                                    scaled(cmd_clip.width, p.mask_target.width, target.width),
-                                    scaled(cmd_clip.height, p.mask_target.height, target.height)};
-            const Clip mask_full{0, 0, p.mask_target.width, p.mask_target.height};
+            }
+            const Clip mask_scissor{
+                scaled_mask_coord(cmd_clip.x, p.mask_target.width, target.width),
+                scaled_mask_coord(cmd_clip.y, p.mask_target.height, target.height),
+                scaled_mask_coord(cmd_clip.width, p.mask_target.width, target.width),
+                scaled_mask_coord(cmd_clip.height, p.mask_target.height, target.height)};
             const Clip mask_clipped = intersect(mask_scissor, mask_full);
             if (mask_clipped.width <= 0 || mask_clipped.height <= 0)
-                continue;
-            if (scratch_mask != command.mask)
             {
-                const Clip mask_area = expand_clip(mask_clipped, 2, mask_full);
-                vkCmdEndRendering(cmd);
-                record_image_barrier(cmd, p.mask_target.handle, p.mask_layout,
-                                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-                p.mask_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                begin_area(p.mask_target.view, p.mask_target.width, p.mask_target.height, mask_area,
-                           true, {}, false);
-                set_scissor(mask_clipped);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                  p.shared->pipelines[kMaskWrite]);
-                pc.mask_write = 1;
-                pc.use_mask = 0;
-                const auto& definition = p.masks[command.mask.value - 1];
+                p.command_mask_slots[batch_end] = -2;
+                continue;
+            }
+            const Clip mask_area = expand_clip(mask_clipped, 2, mask_full);
+
+            // 优先分配至 G(1) 通道（与单通道基准完全一致），若区域重叠则依次分配至 R(0) 或 B(2) 5-bit 通道。
+            int chosen_channel = -1;
+            for (int candidate_ch : {1, 0, 2})
+            {
+                bool conflict = false;
+                for (const auto& sm : p.scheduled_masks)
+                {
+                    if (sm.channel == candidate_ch && clips_overlap(sm.mask_area, mask_area))
+                    {
+                        conflict = true;
+                        break;
+                    }
+                }
+                if (!conflict)
+                {
+                    chosen_channel = candidate_ch;
+                    break;
+                }
+            }
+            if (chosen_channel < 0)
+                break;
+
+            const int slot = static_cast<int>(p.scheduled_masks.size());
+            p.scheduled_masks.push_back(
+                {command.mask, chosen_channel, cmd_clip, mask_clipped, mask_area});
+            p.command_mask_slots[batch_end] = slot;
+            union_mask_area = union_clip(union_mask_area, mask_area);
+        }
+
+        if (!p.scheduled_masks.empty())
+        {
+            record_image_barrier(cmd, p.mask_target.handle, p.mask_layout,
+                                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            p.mask_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            begin_area(p.mask_target.view, p.mask_target.width, p.mask_target.height,
+                       union_mask_area, true, {}, false);
+            bind_geometry();
+            current_pipeline = VK_NULL_HANDLE;
+            pc.use_mask = 0;
+            pc.protection_pass = 0;
+            for (const auto& sm : p.scheduled_masks)
+            {
+                set_scissor(sm.mask_clipped);
+                const PipelineIndex mask_pipe =
+                    sm.channel == 0 ? kMaskWriteR : (sm.channel == 1 ? kMaskWriteG : kMaskWriteB);
+                bind_pipeline(p.shared->pipelines[mask_pipe]);
+                pc.mask_write = sm.channel + 1;
+                const auto& definition = p.masks[sm.id.value - 1];
                 for (std::uint32_t i = 0; i < definition.command_count; ++i)
                 {
                     const std::size_t m_idx = definition.first_command + i;
@@ -1120,56 +1325,92 @@ void Renderer::render(Target target, const View& view, TargetContents contents)
                     const auto& texture = p.textures[m_tex_idx];
                     pc.atlas_texels = texture.texel_transform;
                     push();
-                    // Dummy mask prevents sampling an attachment currently being written.
                     p.push_descriptors(cmd, p.shared->pipeline_layout, texture.image.view,
-                                       p.dummy.view, p.shared->atlas_sampler);
+                                       p.dummy.view,
+                                       texture.normalized_sampler ? p.shared->sampler
+                                                                  : p.shared->atlas_sampler);
                     vkCmdDrawIndexed(cmd, draw.index_count, 1, draw.first_index, 0, 0);
                 }
-                vkCmdEndRendering(cmd);
-                record_image_barrier(cmd, p.mask_target.handle, p.mask_layout,
-                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                p.mask_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                begin_area(p.color_target.view, target.width, target.height, char_clip, false, {},
-                           true);
-                current_pipeline = VK_NULL_HANDLE;
-                scratch_mask = command.mask;
-                scratch_clip = cmd_clip;
             }
-            set_scissor(scratch_clip);
-            pc.mask_write = 0;
-            pc.use_mask = 1;
+            vkCmdEndRendering(cmd);
+            record_image_barrier(cmd, p.mask_target.handle, p.mask_layout,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            p.mask_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+
+        if (!color_cleared)
+        {
+            record_image_barrier(cmd, p.color_target.handle, p.color_layout,
+                                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            p.color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            begin_area(p.color_target.view, target.width, target.height, char_clip, true, {},
+                       false);
+            color_cleared = true;
         }
         else
         {
-            set_scissor(char_clip);
-            pc.use_mask = 0;
+            begin_area(p.color_target.view, target.width, target.height, char_clip, false, {},
+                       true);
         }
-        const auto tex_idx = p.command_textures[cmd_idx];
-        if (tex_idx >= p.textures.size())
-            throw std::runtime_error("prepared draw texture is unavailable");
-        const auto& texture = p.textures[tex_idx];
-        pc.atlas_texels = texture.texel_transform;
-        p.push_descriptors(cmd, p.shared->pipeline_layout, texture.image.view,
-                           command.mask.valid() ? p.mask_target.view : p.dummy.view,
-                           p.shared->atlas_sampler);
-        if (straight && command.protection == ColorProtection::PreserveTranslucent)
+
+        bind_geometry();
+        current_pipeline = VK_NULL_HANDLE;
+        pc.mask_write = 0;
+        for (std::size_t cmd_idx = batch_start; cmd_idx < batch_end; ++cmd_idx)
         {
-            bind_pipeline(p.shared->pipelines[kProtectionPass]);
-            pc.protection_pass = 1;
-            pc.premultiply = 0;
+            const auto& command = p.commands[cmd_idx];
+            if (!command.index_count)
+                continue;
+            if (command.mask.valid())
+            {
+                const int m_slot = p.command_mask_slots[cmd_idx];
+                if (m_slot < 0)
+                    continue;
+                const auto& sm = p.scheduled_masks[static_cast<std::size_t>(m_slot)];
+                set_scissor(sm.cmd_clip);
+                pc.use_mask = sm.channel + 1;
+            }
+            else
+            {
+                set_scissor(char_clip);
+                pc.use_mask = 0;
+            }
+            const auto tex_idx = p.command_textures[cmd_idx];
+            if (tex_idx >= p.textures.size())
+                throw std::runtime_error("prepared draw texture is unavailable");
+            const auto& texture = p.textures[tex_idx];
+            pc.atlas_texels = texture.texel_transform;
+            p.push_descriptors(cmd, p.shared->pipeline_layout, texture.image.view,
+                               command.mask.valid() ? p.mask_target.view : p.dummy.view,
+                               texture.normalized_sampler ? p.shared->sampler
+                                                          : p.shared->atlas_sampler);
+            if (command.protection == ColorProtection::PreserveTranslucent)
+            {
+                bind_pipeline(p.shared->pipelines[kProtectionPass]);
+                pc.protection_pass = 1;
+                pc.premultiply = 0;
+                push();
+                vkCmdDrawIndexed(cmd, command.index_count, 1, command.first_index, 0, 0);
+                pc.protection_pass = 0;
+            }
+            const auto pipe = command.blend == BlendMode::Multiply ? kMultiply : kStraightOver;
+            pc.premultiply = command.blend == BlendMode::Multiply ? 1 : 0;
+            bind_pipeline(p.shared->pipelines[pipe]);
             push();
             vkCmdDrawIndexed(cmd, command.index_count, 1, command.first_index, 0, 0);
-            pc.protection_pass = 0;
         }
-        const auto pipe = command.blend == BlendMode::Multiply
-                              ? kMultiply
-                              : (straight ? kStraightOver : kPremultipliedOver);
-        pc.premultiply = command.blend == BlendMode::Multiply || !straight ? 1 : 0;
-        bind_pipeline(p.shared->pipelines[pipe]);
-        push();
-        vkCmdDrawIndexed(cmd, command.index_count, 1, command.first_index, 0, 0);
+        vkCmdEndRendering(cmd);
+        batch_start = batch_end;
     }
-    vkCmdEndRendering(cmd);
+
+    if (!color_cleared)
+    {
+        record_image_barrier(cmd, p.color_target.handle, p.color_layout,
+                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        p.color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        begin_area(p.color_target.view, target.width, target.height, char_clip, true, {}, false);
+        vkCmdEndRendering(cmd);
+    }
     if (straight)
     {
         record_image_barrier(cmd, p.color_target.handle, p.color_layout,

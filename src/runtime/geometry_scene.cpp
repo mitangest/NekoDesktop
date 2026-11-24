@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <numbers>
@@ -28,6 +29,12 @@ namespace
                                                                 double u, double v) noexcept
 {
     return detail::evaluate_precise(patch, u, v);
+}
+[[gnu::noinline]] void evaluate_prepared_patch_4(const detail::PreparedPatch& patch,
+                                                 const double u[4], const double v[4],
+                                                 double out_x[4], double out_y[4]) noexcept
+{
+    detail::evaluate_precise_4(patch, u, v, out_x, out_y);
 }
 struct ResourceTag
 {
@@ -762,9 +769,39 @@ struct GeometryInstance::Impl
         std::pair<int, int> dimensions;
         const model::IconRect* rect;
         TextureId texture;
+        std::uint32_t first_index{0};
+        std::uint32_t index_count{0};
+    };
+    struct CurveSnapshot
+    {
+        bool valid{false};
+        std::array<float, 2> domain_corner{};
+        std::array<float, 4> domain_inverse{};
+        detail::PreparedPatch patch{};
+    };
+    struct PrimitiveVertexSnapshot
+    {
+        bool valid{false};
+        NodeId node{};
+        const model::IconRect* rect{nullptr};
+        TextureId texture{};
+        std::uint32_t base{0};
+        std::uint32_t count{0};
+        std::array<float, 6> world{};
+        std::array<float, 2> attachment_offset{};
+        NodeId excluded_curve{};
+        float opacity{0};
+        std::uint8_t curve_len{0};
+        std::array<std::uint32_t, 16> curve_nodes{};
     };
     // Index topology and atlas UVs survive pose-only changes. Rects belong to scene.
     std::vector<FrameGrid> frame_grids;
+    std::vector<AlphaOccupancyGrid> alpha_grids;
+    bool has_alpha_grids{false};
+    std::vector<CurveSnapshot> curve_snapshots;
+    std::vector<std::uint8_t> curve_unchanged;
+    std::vector<PrimitiveVertexSnapshot> primitive_snapshots;
+    bool vertex_snapshots_valid{false};
     std::vector<DrawCommand> commands, mask_commands;
     std::vector<MaskDefinition> masks;
     std::vector<DrawCommand> node_commands;
@@ -778,13 +815,16 @@ struct GeometryInstance::Impl
     Impl(const GeometryScene& scene_owner, const CompiledData& data)
         : owner(scene_owner), scene(data), input(data.variables.size() + 1),
           parameters(input.size()), states(data.nodes.size()), key_cursors(data.nodes.size()),
-          world_patches(data.nodes.size()), node_commands(data.nodes.size()),
-          used_masks(data.masks.size()), needed_mask_sources(data.nodes.size())
+          world_patches(data.nodes.size()), alpha_grids(data.textures.size()),
+          curve_snapshots(data.nodes.size()), curve_unchanged(data.nodes.size()),
+          node_commands(data.nodes.size()), used_masks(data.masks.size()),
+          needed_mask_sources(data.nodes.size())
     {
         primitives.reserve(data.nodes.size());
         vertices.reserve(data.vertex_capacity);
         indices.reserve(data.index_capacity);
         frame_grids.reserve(data.nodes.size());
+        primitive_snapshots.reserve(data.nodes.size());
         commands.reserve(data.nodes.size());
         mask_commands.reserve(data.mask_command_capacity);
         masks.resize(data.masks.size());
@@ -835,6 +875,47 @@ struct GeometryInstance::Impl
         const auto result = evaluate_prepared_patch(*s.world_patch, uv.x, uv.y);
         return {static_cast<float>(result[0]), static_cast<float>(result[1])};
     }
+    static void warp_4(const State& s, Vec2 p[4]) noexcept
+    {
+        const double cx = static_cast<double>(s.domain_corner.x);
+        const double cy = static_cast<double>(s.domain_corner.y);
+        const double inv0 = static_cast<double>(s.domain_inverse[0]);
+        const double inv1 = static_cast<double>(s.domain_inverse[1]);
+        const double inv2 = static_cast<double>(s.domain_inverse[2]);
+        const double inv3 = static_cast<double>(s.domain_inverse[3]);
+        double u[4]{}, v[4]{}, ox[4]{}, oy[4]{};
+        for (int k = 0; k < 4; ++k)
+        {
+            const double x = static_cast<double>(p[k].x) - cx;
+            const double y = static_cast<double>(p[k].y) - cy;
+            u[k] = static_cast<double>(static_cast<float>(x * inv0 + y * inv2));
+            v[k] = static_cast<double>(static_cast<float>(x * inv1 + y * inv3));
+        }
+        evaluate_prepared_patch_4(*s.world_patch, u, v, ox, oy);
+        for (int k = 0; k < 4; ++k)
+        {
+            p[k].x = static_cast<float>(ox[k]);
+            p[k].y = static_cast<float>(oy[k]);
+        }
+    }
+    void deform_4(NodeId start, Vec2 p[4]) const noexcept
+    {
+        NodeId id = start;
+        if (!states[id.value].transform.mesh)
+            id = states[id.value].next_curve;
+        while (id.valid())
+        {
+            const auto& s = states[id.value];
+            warp_4(s, p);
+            id = s.next_curve;
+        }
+        if (start.valid() && states[start.value].excluded_curve.valid())
+        {
+            const Vec2 off = states[start.value].attachment_offset;
+            for (int k = 0; k < 4; ++k)
+                p[k] = p[k] + off;
+        }
+    }
 };
 GeometryInstance::GeometryInstance(const GeometryScene& scene)
     : impl_(std::make_unique<Impl>(scene, *scene.impl_))
@@ -844,6 +925,16 @@ GeometryInstance::~GeometryInstance() = default;
 const GeometryScene& GeometryInstance::scene() const noexcept
 {
     return impl_->owner;
+}
+void GeometryInstance::set_texture_alpha_grid(TextureId id, AlphaOccupancyGrid grid)
+{
+    if (!id.valid() || id.value == 0 || id.value > impl_->alpha_grids.size())
+        return;
+    impl_->has_alpha_grids = impl_->has_alpha_grids || grid.valid();
+    impl_->alpha_grids[id.value - 1] = std::move(grid);
+    impl_->frame_grids.clear();
+    impl_->vertex_snapshots_valid = false;
+    impl_->frame_ready = false;
 }
 GeometryStatus GeometryInstance::set_parameter(ParamId id, float value) noexcept
 {
@@ -1291,7 +1382,12 @@ GeometryStatus GeometryInstance::build_frame() noexcept
         vertex_count += static_cast<std::size_t>(dimensions.first + 1) *
                         static_cast<std::size_t>(dimensions.second + 1);
         if (!rebuild_indices)
-            rebuild_indices = instance.frame_grids[i].dimensions != dimensions;
+        {
+            const auto& fg = instance.frame_grids[i];
+            rebuild_indices = fg.dimensions != dimensions ||
+                              (instance.has_alpha_grids &&
+                               (fg.rect != p.rect || fg.texture != p.texture));
+        }
     }
     if (rebuild_indices)
     {
@@ -1301,100 +1397,254 @@ GeometryStatus GeometryInstance::build_frame() noexcept
             ++instance.index_revision;
         instance.indices.clear();
         instance.frame_grids.clear();
+        instance.vertex_snapshots_valid = false;
     }
-    instance.vertices.resize(vertex_count);
-    std::uint32_t first_index = 0, base = 0;
+    if (instance.vertices.size() != vertex_count)
+    {
+        instance.vertices.resize(vertex_count);
+        instance.vertex_snapshots_valid = false;
+    }
+
+    // 逐曲线节点比对上一帧控制网格与域逆变换，供下方静止图层顶点段 O(1) 零误差复用判定。
+    for (std::size_t nid = 1; nid < instance.states.size(); ++nid)
+    {
+        const auto& s = instance.states[nid];
+        auto& snap = instance.curve_snapshots[nid];
+        if (!s.world_patch)
+        {
+            instance.curve_unchanged[nid] = snap.valid ? 0u : 1u;
+            snap.valid = false;
+            continue;
+        }
+        const std::array<float, 2> dc{s.domain_corner.x, s.domain_corner.y};
+        const bool same =
+            snap.valid && std::memcmp(dc.data(), snap.domain_corner.data(), sizeof(dc)) == 0 &&
+            std::memcmp(s.domain_inverse.data(), snap.domain_inverse.data(),
+                        sizeof(s.domain_inverse)) == 0 &&
+            std::memcmp(s.world_patch->data(), snap.patch.data(), sizeof(detail::PreparedPatch)) ==
+                0;
+        instance.curve_unchanged[nid] = same ? 1u : 0u;
+        if (!same)
+        {
+            snap.valid = true;
+            snap.domain_corner = dc;
+            snap.domain_inverse = s.domain_inverse;
+            snap.patch = *s.world_patch;
+        }
+    }
+    if (instance.primitive_snapshots.size() != instance.primitives.size())
+    {
+        instance.primitive_snapshots.assign(instance.primitives.size(), {});
+        instance.vertex_snapshots_valid = false;
+    }
+
+    std::uint32_t base = 0;
     std::size_t primitive_index = 0;
     for (auto& p : instance.primitives)
     {
+        const std::size_t p_idx = primitive_index++;
         const auto& r = *p.rect;
         const auto [nx, ny] = instance.states[p.node.value].mesh_path ? grid(p.mesh_division, r)
                                                                       : std::pair<int, int>{1, 1};
         const bool reuse_uv = !rebuild_indices &&
-                              instance.frame_grids[primitive_index].rect == p.rect &&
-                              instance.frame_grids[primitive_index].texture == p.texture;
-        const Impl::FrameGrid frame_grid{{nx, ny}, p.rect, p.texture};
-        if (rebuild_indices)
-            instance.frame_grids.push_back(frame_grid);
-        else
-            instance.frame_grids[primitive_index] = frame_grid;
-        ++primitive_index;
-        const auto first = first_index;
-        const auto index_count = static_cast<std::uint32_t>(nx * ny * 6);
-        first_index += index_count;
-        const auto& texture = instance.scene.textures[p.texture.value - 1];
-        const float inv_tex_w = 1.0f / static_cast<float>(texture.width);
-        const float inv_tex_h = 1.0f / static_cast<float>(texture.height);
-        const auto& world = instance.states[p.node.value].world;
-        const double left = -static_cast<double>(r.origin_x);
-        const double top = -static_cast<double>(r.origin_y);
-        // Author tessellation saves the four rigid world corners first, then
-        // interpolates their rows in double and saves each point before curves.
-        // Directly transforming local grid points loses this Float32 boundary.
-        const auto corner = [&](double x, double y) noexcept
+                              instance.frame_grids[p_idx].rect == p.rect &&
+                              instance.frame_grids[p_idx].texture == p.texture;
+        const auto v_count = static_cast<std::uint32_t>((nx + 1) * (ny + 1));
+
+        const auto& node_state = instance.states[p.node.value];
+        const auto& world = node_state.world;
+        const std::array<float, 6> world_arr{world.a, world.b, world.c, world.d,
+                                             world.translation.x, world.translation.y};
+        const std::array<float, 2> attach_arr{node_state.attachment_offset.x,
+                                              node_state.attachment_offset.y};
+
+        std::array<std::uint32_t, 16> chain_ids{};
+        std::uint8_t chain_len = 0;
+        bool chain_cacheable = true;
+        bool all_curves_unchanged = true;
         {
-            const auto saved = world.apply(x, y);
-            return std::array<double, 2>{saved.x, saved.y};
-        };
-        const auto top_left = corner(left, top);
-        const auto top_right = corner(left + static_cast<double>(r.width), top);
-        const auto bottom_left = corner(left, top + static_cast<double>(r.height));
-        const auto bottom_right =
-            corner(left + static_cast<double>(r.width), top + static_cast<double>(r.height));
-        for (int y = 0; y <= ny; ++y)
-        {
-            const double row = static_cast<double>(y) / ny;
-            const double row_left_x = (1 - row) * top_left[0] + row * bottom_left[0];
-            const double row_left_y = (1 - row) * top_left[1] + row * bottom_left[1];
-            const double row_right_x = (1 - row) * top_right[0] + row * bottom_right[0];
-            const double row_right_y = (1 - row) * top_right[1] + row * bottom_right[1];
-            for (int x = 0; x <= nx; ++x)
+            NodeId cid = node_state.transform.mesh ? p.node : node_state.next_curve;
+            while (cid.valid())
             {
-                // Atlas packing affects UV only. Adding a large atlas offset and
-                // subtracting it before deformation loses local subpixel precision.
-                const double column = static_cast<double>(x) / nx;
-                const Vec2 rigid_point{
-                    static_cast<float>((1 - column) * row_left_x + column * row_right_x),
-                    static_cast<float>((1 - column) * row_left_y + column * row_right_y)};
-                const auto point = instance.deform(p.node, rigid_point);
-                auto& vertex =
-                    instance.vertices[base + static_cast<std::uint32_t>(y * (nx + 1) + x)];
-                vertex.x = point.x;
-                vertex.y = point.y;
-                vertex.color = {1, 1, 1, p.opacity};
-                if (!reuse_uv)
+                if (chain_len >= chain_ids.size())
                 {
-                    // Atlas coordinates use the original local grid ratios in
-                    // double, independently of the saved rigid corner interpolation.
-                    // UV packing has its own Float32 boundary.
-                    const double local_x =
-                        static_cast<double>(x) / nx * static_cast<double>(r.width);
-                    const double local_y =
-                        static_cast<double>(y) / ny * static_cast<double>(r.height);
-                    const float u = static_cast<float>(static_cast<double>(r.left) + local_x);
-                    // Source atlas V is saved from the lower edge before converting
-                    // to our top-origin UV. Reversing the save order changes the
-                    // texture sample along translucent edges.
-                    const float bottom_v = static_cast<float>(static_cast<double>(texture.height) -
-                                                              static_cast<double>(r.top) - local_y);
-                    const float v = static_cast<float>(texture.height) - bottom_v;
-                    vertex.u = u * inv_tex_w;
-                    vertex.v = v * inv_tex_h;
+                    chain_cacheable = false;
+                    all_curves_unchanged = false;
+                    break;
                 }
+                chain_ids[chain_len++] = cid.value;
+                if (!instance.curve_unchanged[cid.value])
+                    all_curves_unchanged = false;
+                cid = instance.states[cid.value].next_curve;
             }
         }
+
+        auto& psnap = instance.primitive_snapshots[p_idx];
+        const bool geom_unchanged =
+            instance.vertex_snapshots_valid && reuse_uv && chain_cacheable &&
+            all_curves_unchanged && psnap.valid && psnap.node == p.node && psnap.rect == p.rect &&
+            psnap.texture == p.texture && psnap.base == base && psnap.count == v_count &&
+            psnap.excluded_curve == node_state.excluded_curve && psnap.curve_len == chain_len &&
+            std::memcmp(psnap.world.data(), world_arr.data(), sizeof(world_arr)) == 0 &&
+            std::memcmp(psnap.attachment_offset.data(), attach_arr.data(), sizeof(attach_arr)) ==
+                0 &&
+            std::memcmp(psnap.curve_nodes.data(), chain_ids.data(),
+                        static_cast<std::size_t>(chain_len) * sizeof(std::uint32_t)) == 0;
+
+        if (geom_unchanged)
+        {
+            if (std::memcmp(&psnap.opacity, &p.opacity, sizeof(float)) != 0)
+            {
+                for (std::uint32_t k = 0; k < v_count; ++k)
+                    instance.vertices[base + k].color = {1, 1, 1, p.opacity};
+                psnap.opacity = p.opacity;
+            }
+        }
+        else
+        {
+            const auto& texture = instance.scene.textures[p.texture.value - 1];
+            const float inv_tex_w = 1.0f / static_cast<float>(texture.width);
+            const float inv_tex_h = 1.0f / static_cast<float>(texture.height);
+            const double left = -static_cast<double>(r.origin_x);
+            const double top = -static_cast<double>(r.origin_y);
+            // Author tessellation saves the four rigid world corners first, then
+            // interpolates their rows in double and saves each point before curves.
+            // Directly transforming local grid points loses this Float32 boundary.
+            const auto corner = [&](double x, double y) noexcept
+            {
+                const auto saved = world.apply(x, y);
+                return std::array<double, 2>{saved.x, saved.y};
+            };
+            const auto top_left = corner(left, top);
+            const auto top_right = corner(left + static_cast<double>(r.width), top);
+            const auto bottom_left = corner(left, top + static_cast<double>(r.height));
+            const auto bottom_right =
+                corner(left + static_cast<double>(r.width), top + static_cast<double>(r.height));
+            for (int y = 0; y <= ny; ++y)
+            {
+                const double row = static_cast<double>(y) / ny;
+                const double row_left_x = (1 - row) * top_left[0] + row * bottom_left[0];
+                const double row_left_y = (1 - row) * top_left[1] + row * bottom_left[1];
+                const double row_right_x = (1 - row) * top_right[0] + row * bottom_right[0];
+                const double row_right_y = (1 - row) * top_right[1] + row * bottom_right[1];
+                const double local_y = static_cast<double>(y) / ny * static_cast<double>(r.height);
+                const float bottom_v = static_cast<float>(static_cast<double>(texture.height) -
+                                                          static_cast<double>(r.top) - local_y);
+                const float v_norm = (static_cast<float>(texture.height) - bottom_v) * inv_tex_h;
+
+                int x = 0;
+                for (; x + 3 <= nx; x += 4)
+                {
+                    Vec2 pts[4]{};
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        const double column = static_cast<double>(x + k) / nx;
+                        pts[k] = {static_cast<float>((1 - column) * row_left_x +
+                                                     column * row_right_x),
+                                  static_cast<float>((1 - column) * row_left_y +
+                                                     column * row_right_y)};
+                    }
+                    instance.deform_4(p.node, pts);
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        auto& vertex =
+                            instance.vertices[base +
+                                              static_cast<std::uint32_t>(y * (nx + 1) + x + k)];
+                        vertex.x = pts[k].x;
+                        vertex.y = pts[k].y;
+                        vertex.color = {1, 1, 1, p.opacity};
+                        if (!reuse_uv)
+                        {
+                            const double local_x =
+                                static_cast<double>(x + k) / nx * static_cast<double>(r.width);
+                            const float u =
+                                static_cast<float>(static_cast<double>(r.left) + local_x);
+                            vertex.u = u * inv_tex_w;
+                            vertex.v = v_norm;
+                        }
+                    }
+                }
+                for (; x <= nx; ++x)
+                {
+                    const double column = static_cast<double>(x) / nx;
+                    const Vec2 rigid_point{
+                        static_cast<float>((1 - column) * row_left_x + column * row_right_x),
+                        static_cast<float>((1 - column) * row_left_y + column * row_right_y)};
+                    const auto point = instance.deform(p.node, rigid_point);
+                    auto& vertex =
+                        instance.vertices[base + static_cast<std::uint32_t>(y * (nx + 1) + x)];
+                    vertex.x = point.x;
+                    vertex.y = point.y;
+                    vertex.color = {1, 1, 1, p.opacity};
+                    if (!reuse_uv)
+                    {
+                        const double local_x =
+                            static_cast<double>(x) / nx * static_cast<double>(r.width);
+                        const float u = static_cast<float>(static_cast<double>(r.left) + local_x);
+                        vertex.u = u * inv_tex_w;
+                        vertex.v = v_norm;
+                    }
+                }
+            }
+
+            psnap.valid = chain_cacheable;
+            psnap.node = p.node;
+            psnap.rect = p.rect;
+            psnap.texture = p.texture;
+            psnap.base = base;
+            psnap.count = v_count;
+            psnap.world = world_arr;
+            psnap.attachment_offset = attach_arr;
+            psnap.excluded_curve = node_state.excluded_curve;
+            psnap.opacity = p.opacity;
+            psnap.curve_len = chain_len;
+            psnap.curve_nodes = chain_ids;
+        }
+
+        std::uint32_t first = 0;
+        std::uint32_t index_count = 0;
         if (rebuild_indices)
+        {
+            first = static_cast<std::uint32_t>(instance.indices.size());
+            const AlphaOccupancyGrid* occ =
+                (p.texture.value > 0 && p.texture.value <= instance.alpha_grids.size())
+                    ? &instance.alpha_grids[p.texture.value - 1]
+                    : nullptr;
+            const bool can_cull = occ && occ->valid();
+            const float inv_nx = 1.0f / static_cast<float>(nx);
+            const float inv_ny = 1.0f / static_cast<float>(ny);
             for (int y = 0; y < ny; ++y)
+            {
+                const float ty0 = r.top + static_cast<float>(y) * inv_ny * r.height;
+                const float ty1 = r.top + static_cast<float>(y + 1) * inv_ny * r.height;
                 for (int x = 0; x < nx; ++x)
                 {
+                    if (can_cull)
+                    {
+                        const float tx0 = r.left + static_cast<float>(x) * inv_nx * r.width;
+                        const float tx1 = r.left + static_cast<float>(x + 1) * inv_nx * r.width;
+                        if (!occ->any_alpha_in_texel_rect(tx0, ty0, tx1, ty1))
+                            continue;
+                    }
                     const auto a = base + static_cast<std::uint32_t>(y * (nx + 1) + x);
                     const auto b = a + 1, c = a + static_cast<std::uint32_t>(nx + 1), d = c + 1;
                     for (const auto index : {a, b, c, b, d, c})
                         instance.indices.push_back(index);
                 }
-        base += static_cast<std::uint32_t>((nx + 1) * (ny + 1));
+            }
+            index_count = static_cast<std::uint32_t>(instance.indices.size()) - first;
+            instance.frame_grids.push_back({{nx, ny}, p.rect, p.texture, first, index_count});
+        }
+        else
+        {
+            first = instance.frame_grids[p_idx].first_index;
+            index_count = instance.frame_grids[p_idx].index_count;
+            instance.frame_grids[p_idx].rect = p.rect;
+            instance.frame_grids[p_idx].texture = p.texture;
+        }
+        base += v_count;
         const auto mask = instance.scene.nodes[p.node.value].mask;
-        if (mask.valid() && p.opacity > 0)
+        if (mask.valid() && p.opacity > 0 && index_count > 0)
             instance.used_masks[mask.value - 1] = true;
         const DrawCommand command{p.texture,
                                   first,
@@ -1407,9 +1657,10 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                                   mask};
         p.draw = command;
         instance.node_commands[p.node.value] = command;
-        if (p.opacity > 0)
+        if (p.opacity > 0 && index_count > 0)
             instance.commands.push_back(command);
     }
+    instance.vertex_snapshots_valid = true;
     for (std::size_t i = 0; i < instance.scene.masks.size(); ++i)
     {
         if (!instance.used_masks[i])

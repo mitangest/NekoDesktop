@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(nekomote
-    VERSION 0.7.0
+    VERSION 0.9.0
     DESCRIPTION "NekoDesktop: native Vulkan 1.4 2D model runtime and live wallpaper for Windows 11"
     LANGUAGES C CXX)
 
@@ -94,6 +94,7 @@ add_subdirectory(tools/import_emote)
 add_subdirectory(tools/audio_convert)
 add_subdirectory(tools/model_convert)
 add_subdirectory(tools/png_recompress)
+add_subdirectory(tools/bc7_convert)
 
 if(NEKOMOTE_BUILD_TOOLS)
     add_subdirectory(tools/pose_probe)

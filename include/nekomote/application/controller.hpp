@@ -48,8 +48,11 @@ struct ControllerConfig
 struct CandidateTexture
 {
     TextureId id;
+    bool is_bc7{false};
+    asset_io::DecodedBc7Image bc7;
     asset_io::DecodedImageRgba8 image;
     TextureRegion region;
+    AlphaOccupancyGrid alpha_grid;
 };
 
 struct CandidateCpu

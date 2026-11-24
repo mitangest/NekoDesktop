@@ -129,6 +129,12 @@ nekomote_error WallpaperInstance::set_assets_dir(const std::filesystem::path& di
     assets_dir_ = dir;
     if (!controller_.scan_assets(dir))
     {
+        if (!controller_.catalog().version_error.empty())
+        {
+            error_string_ = controller_.catalog().version_error;
+            set_error(NEKOMOTE_ERROR_INVALID_INPUT, error_string_.c_str());
+            return NEKOMOTE_ERROR_INVALID_INPUT;
+        }
         error_string_ = "no characters found in " + dir.string();
         set_error(NEKOMOTE_ERROR_NOT_FOUND, error_string_.c_str());
         return NEKOMOTE_ERROR_NOT_FOUND;
@@ -439,8 +445,26 @@ void WallpaperInstance::finish_candidate_gpu(const application::CandidateCpu& ca
                               : std::make_unique<render_gl::Renderer>(loader_);
         next->reserve({capacity.vertices, capacity.indices, capacity.commands,
                        scene.textures().size(), capacity.mask_commands, capacity.masks});
-        for (const auto& [id, image, region] : candidate.textures)
-            next->upload_texture(id, image, region);
+        for (const auto& tex : candidate.textures)
+        {
+            if (tex.is_bc7)
+            {
+                auto decoded = asset_io::decode_bc7_to_rgba8(tex.bc7);
+                TextureRegion gl_region = tex.region;
+                if (gl_region.source_width > 0 &&
+                    (decoded.width > gl_region.source_width ||
+                     decoded.height > gl_region.source_height))
+                {
+                    gl_region.source_width = std::max(gl_region.source_width, decoded.width);
+                    gl_region.source_height = std::max(gl_region.source_height, decoded.height);
+                }
+                next->upload_texture(tex.id, decoded, gl_region);
+            }
+            else
+            {
+                next->upload_texture(tex.id, tex.image, tex.region);
+            }
+        }
         if (output_width_ > 0 && output_height_ > 0)
         {
             next->prepare(candidate.instance->frame());
@@ -472,8 +496,33 @@ void WallpaperInstance::finish_candidate_gpu(const application::CandidateCpu& ca
             next->begin_upload_batch();
             try
             {
-                for (const auto& [id, image, region] : candidate.textures)
-                    next->upload_texture(id, image, region);
+                const bool hw_bc7 = next->supports_bc7();
+                for (const auto& tex : candidate.textures)
+                {
+                    if (tex.is_bc7 && hw_bc7)
+                    {
+                        next->upload_bc7_texture(tex.id, tex.bc7, tex.region);
+                    }
+                    else if (tex.is_bc7)
+                    {
+                        auto decoded = asset_io::decode_bc7_to_rgba8(tex.bc7);
+                        TextureRegion fallback_region = tex.region;
+                        if (fallback_region.source_width > 0 &&
+                            (decoded.width > fallback_region.source_width ||
+                             decoded.height > fallback_region.source_height))
+                        {
+                            fallback_region.source_width =
+                                std::max(fallback_region.source_width, decoded.width);
+                            fallback_region.source_height =
+                                std::max(fallback_region.source_height, decoded.height);
+                        }
+                        next->upload_texture(tex.id, decoded, fallback_region);
+                    }
+                    else
+                    {
+                        next->upload_texture(tex.id, tex.image, tex.region);
+                    }
+                }
                 next->end_upload_batch();
             }
             catch (...)
@@ -566,12 +615,70 @@ void WallpaperInstance::create_audio_device(application::CandidateCpu& candidate
 void WallpaperInstance::apply_background(const std::filesystem::path& path, double fade_duration,
                                          int bg_index)
 {
-    auto new_image = asset_io::load_png(path);
+    auto new_image = asset_io::load_background_texture(path);
     if (!new_image.ok)
     {
         error_string_ = new_image.error;
         return;
     }
+    const auto resolve_bg_dims = [](const asset_io::TextureAssetResult& tex) -> std::pair<int, int>
+    {
+        const int w = tex.region.source_width > 0
+                          ? tex.region.source_width
+                          : (tex.is_bc7 ? tex.bc7.width : tex.rgba.width);
+        const int h = tex.region.source_height > 0
+                          ? tex.region.source_height
+                          : (tex.is_bc7 ? tex.bc7.height : tex.rgba.height);
+        return {w, h};
+    };
+    const auto upload_gl_bg = [](render_gl::Renderer& r, TextureId id,
+                                 const asset_io::TextureAssetResult& tex)
+    {
+        if (tex.is_bc7)
+        {
+            auto decoded = asset_io::decode_bc7_to_rgba8(tex.bc7);
+            TextureRegion gl_region = tex.region;
+            if (gl_region.source_width > 0 &&
+                (decoded.width > gl_region.source_width || decoded.height > gl_region.source_height))
+            {
+                gl_region.source_width = std::max(gl_region.source_width, decoded.width);
+                gl_region.source_height = std::max(gl_region.source_height, decoded.height);
+            }
+            r.upload_texture(id, decoded, gl_region);
+        }
+        else
+        {
+            r.upload_texture(id, tex.rgba);
+        }
+    };
+#if defined(NEKOMOTE_HAS_VULKAN)
+    const auto upload_vk_bg = [](render_vk::Renderer& r, TextureId id,
+                                 const asset_io::TextureAssetResult& tex)
+    {
+        if (tex.is_bc7 && r.supports_bc7())
+        {
+            r.upload_bc7_texture(id, tex.bc7, tex.region);
+        }
+        else if (tex.is_bc7)
+        {
+            auto decoded = asset_io::decode_bc7_to_rgba8(tex.bc7);
+            TextureRegion vk_region = tex.region;
+            if (vk_region.source_width > 0 &&
+                (decoded.width > vk_region.source_width || decoded.height > vk_region.source_height))
+            {
+                vk_region.source_width = std::max(vk_region.source_width, decoded.width);
+                vk_region.source_height = std::max(vk_region.source_height, decoded.height);
+            }
+            r.upload_texture(id, decoded, vk_region);
+        }
+        else
+        {
+            r.upload_texture(id, tex.rgba);
+        }
+    };
+#endif
+
+    const auto [new_w, new_h] = resolve_bg_dims(new_image);
     if (!controller_.has_background() || fade_duration <= 0)
     {
         const TextureId id{1};
@@ -579,7 +686,7 @@ void WallpaperInstance::apply_background(const std::filesystem::path& path, doub
         {
             auto next = std::make_unique<render_gl::Renderer>(renderer_->create_peer());
             next->reserve({8, 12, 2, 2});
-            next->upload_texture(id, new_image.image);
+            upload_gl_bg(*next, id, new_image);
             background_renderer_ = std::move(next);
         }
 #if defined(NEKOMOTE_HAS_VULKAN)
@@ -587,19 +694,18 @@ void WallpaperInstance::apply_background(const std::filesystem::path& path, doub
         {
             auto next = std::make_unique<render_vk::Renderer>(vk_renderer_->create_peer());
             next->reserve({8, 12, 2, 2});
-            next->upload_texture(id, new_image.image);
+            upload_vk_bg(*next, id, new_image);
             vk_background_renderer_ = std::move(next);
         }
 #endif
-        controller_.confirm_background(bg_index, id, id, new_image.image.width,
-                                       new_image.image.height, 0);
+        controller_.confirm_background(bg_index, id, id, new_w, new_h, 0);
         current_background_id_ = id;
-        current_background_width_ = new_image.image.width;
-        current_background_height_ = new_image.image.height;
+        current_background_width_ = new_w;
+        current_background_height_ = new_h;
         current_background_path_ = path;
         return;
     }
-    auto old_image = asset_io::load_png(current_background_path_);
+    auto old_image = asset_io::load_background_texture(current_background_path_);
     if (!old_image.ok)
     {
         error_string_ = old_image.error;
@@ -610,8 +716,8 @@ void WallpaperInstance::apply_background(const std::filesystem::path& path, doub
     {
         auto next = std::make_unique<render_gl::Renderer>(renderer_->create_peer());
         next->reserve({8, 12, 2, 2});
-        next->upload_texture(old_id, old_image.image);
-        next->upload_texture(new_id, new_image.image);
+        upload_gl_bg(*next, old_id, old_image);
+        upload_gl_bg(*next, new_id, new_image);
         background_renderer_ = std::move(next);
     }
 #if defined(NEKOMOTE_HAS_VULKAN)
@@ -622,8 +728,8 @@ void WallpaperInstance::apply_background(const std::filesystem::path& path, doub
         next->begin_upload_batch();
         try
         {
-            next->upload_texture(old_id, old_image.image);
-            next->upload_texture(new_id, new_image.image);
+            upload_vk_bg(*next, old_id, old_image);
+            upload_vk_bg(*next, new_id, new_image);
             next->end_upload_batch();
         }
         catch (...)
@@ -634,11 +740,10 @@ void WallpaperInstance::apply_background(const std::filesystem::path& path, doub
         vk_background_renderer_ = std::move(next);
     }
 #endif
-    controller_.confirm_background(bg_index, old_id, new_id, new_image.image.width,
-                                   new_image.image.height, fade_duration);
+    controller_.confirm_background(bg_index, old_id, new_id, new_w, new_h, fade_duration);
     current_background_id_ = new_id;
-    current_background_width_ = new_image.image.width;
-    current_background_height_ = new_image.image.height;
+    current_background_width_ = new_w;
+    current_background_height_ = new_h;
     current_background_path_ = path;
 }
 

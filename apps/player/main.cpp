@@ -391,6 +391,30 @@ struct GpuHolder
     int background_width{0}, background_height{0};
 };
 
+void upload_asset_texture(player::BackendRenderer& renderer, TextureId id,
+                          const asset_io::TextureAssetResult& tex)
+{
+    if (tex.is_bc7 && renderer.supports_bc7())
+    {
+        renderer.upload_bc7_texture(id, tex.bc7, tex.region);
+    }
+    else if (tex.is_bc7)
+    {
+        auto decoded = asset_io::decode_bc7_to_rgba8(tex.bc7);
+        TextureRegion r = tex.region;
+        if (r.source_width > 0 && (decoded.width > r.source_width || decoded.height > r.source_height))
+        {
+            r.source_width = std::max(r.source_width, decoded.width);
+            r.source_height = std::max(r.source_height, decoded.height);
+        }
+        renderer.upload_texture(id, decoded, r);
+    }
+    else
+    {
+        renderer.upload_texture(id, tex.rgba, tex.region);
+    }
+}
+
 void finish_candidate_gpu(GpuHolder& gpu, const application::CandidateCpu& candidate,
                           const player::BackendRenderer* resource_source,
                           player::BackendKind backend
@@ -416,8 +440,29 @@ void finish_candidate_gpu(GpuHolder& gpu, const application::CandidateCpu& candi
     const auto capacity = scene.frame_capacity();
     gpu.renderer->reserve({capacity.vertices, capacity.indices, capacity.commands,
                            scene.textures().size(), capacity.mask_commands, capacity.masks});
-    for (const auto& [id, image, region] : candidate.textures)
-        gpu.renderer->upload_texture(id, image, region);
+    for (const auto& tex : candidate.textures)
+    {
+        if (tex.is_bc7 && gpu.renderer->supports_bc7())
+        {
+            gpu.renderer->upload_bc7_texture(tex.id, tex.bc7, tex.region);
+        }
+        else if (tex.is_bc7)
+        {
+            auto decoded = asset_io::decode_bc7_to_rgba8(tex.bc7);
+            TextureRegion r = tex.region;
+            if (r.source_width > 0 &&
+                (decoded.width > r.source_width || decoded.height > r.source_height))
+            {
+                r.source_width = std::max(r.source_width, decoded.width);
+                r.source_height = std::max(r.source_height, decoded.height);
+            }
+            gpu.renderer->upload_texture(tex.id, decoded, r);
+        }
+        else
+        {
+            gpu.renderer->upload_texture(tex.id, tex.image, tex.region);
+        }
+    }
 }
 
 std::unique_ptr<audio::Device> create_audio_device(std::shared_ptr<const model::AudioBank> clips)
@@ -468,16 +513,22 @@ GpuCandidate prepare_candidate_gpu(application::CandidateCpu& candidate, const G
         }
         else
         {
-            auto loaded = asset_io::load_png(background);
+            auto loaded = asset_io::load_background_texture(background);
             if (!loaded.ok)
                 throw std::runtime_error(loaded.error);
             result.gpu.background_renderer =
                 std::make_unique<player::BackendRenderer>(result.gpu.renderer->create_peer());
             result.gpu.background_renderer->reserve({8, 12, 2, 2});
             id = TextureId{1};
-            result.gpu.background_renderer->upload_texture(id, loaded.image);
-            result.gpu.background_width = loaded.image.width;
-            result.gpu.background_height = loaded.image.height;
+            upload_asset_texture(*result.gpu.background_renderer, id, loaded);
+            result.gpu.background_width =
+                loaded.region.source_width > 0
+                    ? loaded.region.source_width
+                    : (loaded.is_bc7 ? loaded.bc7.width : loaded.rgba.width);
+            result.gpu.background_height =
+                loaded.region.source_height > 0
+                    ? loaded.region.source_height
+                    : (loaded.is_bc7 ? loaded.bc7.height : loaded.rgba.height);
         }
         check(candidate.instance->set_background(id, result.gpu.background_width,
                                                  result.gpu.background_height),
@@ -511,33 +562,38 @@ void commit_candidate_gpu(GpuHolder& current, GpuCandidate ready) noexcept
 void apply_background_gpu(GpuHolder& gpu, const fs::path& bg_path, double fade_duration,
                           int bg_index, application::WallpaperController& controller)
 {
-    auto new_image = asset_io::load_png(bg_path);
+    auto new_image = asset_io::load_background_texture(bg_path);
     if (!new_image.ok)
         throw std::runtime_error(new_image.error);
     const bool fade = controller.has_background() && fade_duration > 0;
-    std::optional<asset_io::DecodedImageRgba8> old_image;
+    std::optional<asset_io::TextureAssetResult> old_image;
     if (fade)
     {
-        auto loaded = asset_io::load_png(gpu.current_background_path);
+        auto loaded = asset_io::load_background_texture(gpu.current_background_path);
         if (!loaded.ok)
             throw std::runtime_error(loaded.error);
-        old_image = std::move(loaded.image);
+        old_image = std::move(loaded);
     }
     auto ready_path = bg_path;
     auto renderer = std::make_unique<player::BackendRenderer>(gpu.renderer->create_peer());
     renderer->reserve({8, 12, 2, 2});
     const TextureId old_id{1}, new_id{fade ? 2U : 1U};
     if (old_image)
-        renderer->upload_texture(old_id, *old_image);
-    renderer->upload_texture(new_id, new_image.image);
+        upload_asset_texture(*renderer, old_id, *old_image);
+    upload_asset_texture(*renderer, new_id, new_image);
+    const int bg_w = new_image.region.source_width > 0
+                         ? new_image.region.source_width
+                         : (new_image.is_bc7 ? new_image.bc7.width : new_image.rgba.width);
+    const int bg_h = new_image.region.source_height > 0
+                         ? new_image.region.source_height
+                         : (new_image.is_bc7 ? new_image.bc7.height : new_image.rgba.height);
     // CPU confirmation cannot discover an unsupported texture after this point.
-    controller.confirm_background(bg_index, old_id, new_id, new_image.image.width,
-                                  new_image.image.height, fade ? fade_duration : 0);
+    controller.confirm_background(bg_index, old_id, new_id, bg_w, bg_h, fade ? fade_duration : 0);
     gpu.background_renderer = std::move(renderer);
     gpu.current_background_id = new_id;
     gpu.current_background_path = std::move(ready_path);
-    gpu.background_width = new_image.image.width;
-    gpu.background_height = new_image.image.height;
+    gpu.background_width = bg_w;
+    gpu.background_height = bg_h;
 }
 
 struct Surface
@@ -960,19 +1016,25 @@ int run(int argc, char** argv)
             controller.current_program()->find_reaction(o.reaction)));
     if (!o.background.empty())
     {
-        auto new_image = asset_io::load_png(o.background);
+        auto new_image = asset_io::load_background_texture(o.background);
         if (!new_image.ok)
             throw std::runtime_error(new_image.error);
         gpu.background_renderer =
             std::make_unique<player::BackendRenderer>(gpu.renderer->create_peer());
         gpu.background_renderer->reserve({8, 12, 2, 2});
         const TextureId id{1};
-        gpu.background_renderer->upload_texture(id, new_image.image);
-        controller.confirm_background(-1, id, id, new_image.image.width, new_image.image.height, 0);
+        upload_asset_texture(*gpu.background_renderer, id, new_image);
+        const int bg_w = new_image.region.source_width > 0
+                             ? new_image.region.source_width
+                             : (new_image.is_bc7 ? new_image.bc7.width : new_image.rgba.width);
+        const int bg_h = new_image.region.source_height > 0
+                             ? new_image.region.source_height
+                             : (new_image.is_bc7 ? new_image.bc7.height : new_image.rgba.height);
+        controller.confirm_background(-1, id, id, bg_w, bg_h, 0);
         gpu.current_background_id = id;
         gpu.current_background_path = o.background;
-        gpu.background_width = new_image.image.width;
-        gpu.background_height = new_image.image.height;
+        gpu.background_width = bg_w;
+        gpu.background_height = bg_h;
     }
     else if (assets_mode && !controller.config().background.empty())
     {

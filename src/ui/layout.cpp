@@ -270,8 +270,32 @@ bool Context::drawer_header(const char* label, bool is_open, float x, float y, f
     return hover && mouse_pressed_;
 }
 
-bool Context::drawer_item(const char* label, bool is_selected, float x, float y, float w, float h,
-                          const Style& style)
+bool Context::sub_drawer_header(const char* label, bool is_open, bool has_active, float indent,
+                                float x, float y, float w, float h, const Style& style)
+{
+    if (!painter_)
+        return false;
+    const bool hover = mouse_in_rect(x, y, w, h);
+    if (is_open)
+        painter_->draw_rounded_rect(x, y, w, h, 0, Color(0.949f, 0.627f, 0.753f, 0.10f),
+                                    {0, 0, 0, 0});
+    else if (hover)
+        painter_->draw_rounded_rect(x, y, w, h, 0, style.hover_bg, {0, 0, 0, 0});
+    if (is_open || has_active)
+        painter_->draw_solid_rect(x + indent - 8.0f, y + 7.0f, 3.0f, std::max(0.0f, h - 14.0f),
+                                  style.accent);
+    const Color text_col = (hover || is_open || has_active) ? style.text_hover : style.text;
+    const float ty = y + (h - 14.0f) * 0.5f;
+    painter_->draw_text(x + indent, ty, label, 14.0f, text_col);
+    const float arrow_x = x + w - 24.0f;
+    const float arrow_y = y + h * 0.5f;
+    painter_->draw_arrow(arrow_x, arrow_y, 3.5f, is_open, text_col);
+    divider_line(x + indent * 0.5f, y + h - 1.0f, std::max(0.0f, w - indent * 0.5f), style);
+    return hover && mouse_pressed_;
+}
+
+bool Context::drawer_item(const char* label, bool is_selected, float indent, float x, float y,
+                          float w, float h, const Style& style)
 {
     if (!painter_)
         return false;
@@ -282,10 +306,16 @@ bool Context::drawer_item(const char* label, bool is_selected, float x, float y,
         painter_->draw_rounded_rect(x, y, w, h, 0, Color(0.949f, 0.627f, 0.753f, 0.15f),
                                     {0, 0, 0, 0});
     const Color text_col = (hover || is_selected) ? style.text_hover : style.text;
-    const float offset_x = hover ? 35.0f : 30.0f;
+    const float offset_x = hover ? (indent + 5.0f) : indent;
     const float ty = y + (h - style.font_size) * 0.5f;
     painter_->draw_text(x + offset_x, ty, label, style.font_size, text_col);
     return hover && mouse_pressed_;
+}
+
+bool Context::drawer_item(const char* label, bool is_selected, float x, float y, float w, float h,
+                          const Style& style)
+{
+    return drawer_item(label, is_selected, 30.0f, x, y, w, h, style);
 }
 
 bool Context::radio_row(const char* label, const char* badge, bool selected, float x, float y,
@@ -560,8 +590,9 @@ void Context::draw_scrollbar(float x, float y, float w, float h, float content_h
     const float bar_h = std::min(h, std::max(24.0f, h * (h / content_height)));
     const float max_scroll = content_height - h;
     const float ratio = std::clamp(scroll_y / max_scroll, 0.0f, 1.0f);
-    const float bar_y = y + ratio * (h - bar_h);
-    painter_->draw_rounded_rect(bar_x, bar_y, bar_w, bar_h, 2.0f,
+    const float bar_y = std::min(y + ratio * (h - bar_h), (y + h) - bar_h);
+    const float clamped_bar_h = std::min(bar_h, (y + h) - bar_y);
+    painter_->draw_rounded_rect(bar_x, bar_y, bar_w, clamped_bar_h, 2.0f,
                                 Color(style.accent.r, style.accent.g, style.accent.b, 0.85f),
                                 {0, 0, 0, 0});
 }

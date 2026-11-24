@@ -483,6 +483,10 @@ SessionInstance::SessionInstance(const SessionProgram& program, SessionConfig co
 {
 }
 SessionInstance::~SessionInstance() = default;
+void SessionInstance::set_texture_alpha_grid(TextureId id, AlphaOccupancyGrid grid)
+{
+    impl_->player.set_texture_alpha_grid(id, std::move(grid));
+}
 SessionStatus SessionInstance::start() noexcept
 {
     auto& data = *impl_;

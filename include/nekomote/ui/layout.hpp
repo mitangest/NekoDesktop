@@ -56,8 +56,12 @@ class Context
 
     bool drawer_header(const char* label, bool is_open, float x, float y, float w, float h,
                        const Style& style);
+    bool sub_drawer_header(const char* label, bool is_open, bool has_active, float indent, float x,
+                           float y, float w, float h, const Style& style);
     bool drawer_item(const char* label, bool is_selected, float x, float y, float w, float h,
                      const Style& style);
+    bool drawer_item(const char* label, bool is_selected, float indent, float x, float y, float w,
+                     float h, const Style& style);
     bool radio_row(const char* label, const char* badge, bool selected, float x, float y, float w,
                    float h, const Style& style);
     bool switch_row(const char* label, bool& value, float x, float y, float w, float h,

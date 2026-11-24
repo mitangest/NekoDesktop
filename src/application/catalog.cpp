@@ -100,14 +100,15 @@ bool read_json_file(const fs::path& path, Json& out)
     }
 }
 
-void parse_name_map(const Json& obj, std::unordered_map<std::string, std::string>& out)
+void parse_name_map(const Json& obj, std::unordered_map<std::string, std::string>& out,
+                    bool overwrite = true)
 {
     if (!obj.is_object())
         return;
     for (auto it = obj.begin(); it != obj.end(); ++it)
     {
         std::string name = parse_zh_cn_name(it.value());
-        if (!name.empty())
+        if (!name.empty() && (overwrite || !out.contains(it.key())))
             out[it.key()] = std::move(name);
     }
 }
@@ -121,12 +122,44 @@ std::unordered_map<std::string, std::string> load_zh_cn_dict(const fs::path& pat
     return dict;
 }
 
-struct UnifiedNamesConfig
+struct CategoryNamesConfig
 {
+    std::string title{};
     std::unordered_map<std::string, std::string> character_groups;
     std::unordered_map<std::string, std::string> characters;
     std::unordered_map<std::string, std::string> backgrounds;
     std::unordered_map<std::string, std::string> dynamic_backgrounds;
+};
+
+void parse_category_names_object(const Json& j, CategoryNamesConfig& cat, bool overwrite = true)
+{
+    if (!j.is_object())
+        return;
+    if (auto it = j.find("title"); it != j.end())
+    {
+        std::string t = parse_zh_cn_name(*it);
+        if (!t.empty() && (overwrite || cat.title.empty()))
+            cat.title = std::move(t);
+    }
+    if (auto it = j.find("character_groups"); it != j.end())
+        parse_name_map(*it, cat.character_groups, overwrite);
+    if (auto it = j.find("characters"); it != j.end())
+        parse_name_map(*it, cat.characters, overwrite);
+    if (auto it = j.find("backgrounds"); it != j.end())
+        parse_name_map(*it, cat.backgrounds, overwrite);
+    if (auto it = j.find("dynamic_backgrounds"); it != j.end())
+        parse_name_map(*it, cat.dynamic_backgrounds, overwrite);
+}
+
+struct UnifiedNamesConfig
+{
+    int schema_version{1};
+    bool has_names_file{false};
+    bool has_assets_version{false};
+    bool invalid_assets_version{false};
+    std::string assets_version{};
+    CategoryNamesConfig root;
+    std::unordered_map<std::string, CategoryNamesConfig> categories;
 };
 
 UnifiedNamesConfig load_unified_names(const fs::path& path)
@@ -135,26 +168,101 @@ UnifiedNamesConfig load_unified_names(const fs::path& path)
     Json j;
     if (!read_json_file(path, j) || !j.is_object())
         return names;
-    if (auto it = j.find("character_groups"); it != j.end())
-        parse_name_map(*it, names.character_groups);
-    if (auto it = j.find("characters"); it != j.end())
-        parse_name_map(*it, names.characters);
-    if (auto it = j.find("backgrounds"); it != j.end())
-        parse_name_map(*it, names.backgrounds);
-    if (auto it = j.find("dynamic_backgrounds"); it != j.end())
-        parse_name_map(*it, names.dynamic_backgrounds);
+    names.has_names_file = true;
+    if (auto it = j.find("version"); it != j.end() && it->is_number_integer())
+        names.schema_version = it->get<int>();
+    if (auto it = j.find("assets_version"); it != j.end())
+    {
+        if (it->is_string())
+        {
+            names.has_assets_version = true;
+            names.assets_version = it->get<std::string>();
+        }
+        else
+        {
+            names.invalid_assets_version = true;
+        }
+    }
+    parse_category_names_object(j, names.root, true);
+    if (auto it = j.find("categories"); it != j.end() && it->is_object())
+    {
+        for (auto cit = it->begin(); cit != it->end(); ++cit)
+        {
+            if (!cit.value().is_object())
+                continue;
+            auto& cat = names.categories[cit.key()];
+            parse_category_names_object(cit.value(), cat, true);
+            if (cat.title.empty())
+                cat.title = cit.key();
+        }
+    }
     return names;
 }
 
 std::string lookup_background_name(const std::unordered_map<std::string, std::string>& dict,
                                    const std::string& stem)
 {
-    if (auto it = dict.find(stem + ".png"); it != dict.end() && !it->second.empty())
-        return it->second;
-    if (auto it = dict.find(stem); it != dict.end() && !it->second.empty())
-        return it->second;
+    for (const std::string& candidate : {stem + ".bc7", stem + ".png", stem})
+    {
+        if (auto it = dict.find(candidate); it != dict.end() && !it->second.empty())
+            return it->second;
+    }
     return {};
 }
+
+bool is_bg_texture_extension(const std::string& ext)
+{
+    return ext == ".bc7" || ext == ".BC7" || ext == ".png" || ext == ".PNG";
+}
+
+bool is_bc7_extension(const std::string& ext)
+{
+    return ext == ".bc7" || ext == ".BC7";
+}
+
+struct ParsedVariantMeta
+{
+    float cutoff_y{0.0f};
+    bool has_cutoff{false};
+    std::string display_name{};
+    bool hidden{false};
+    int order{0};
+};
+
+ParsedVariantMeta read_variant_meta(const fs::path& meta_path)
+{
+    ParsedVariantMeta out;
+    Json mj;
+    if (!read_json_file(meta_path, mj) || !mj.is_object())
+        return out;
+    try
+    {
+        if (mj.contains("cutoff_y") && mj["cutoff_y"].is_number())
+        {
+            out.cutoff_y = mj["cutoff_y"].get<float>();
+            out.has_cutoff = true;
+        }
+        if (mj.contains("display_name"))
+            out.display_name = parse_zh_cn_name(mj["display_name"]);
+        if (mj.contains("hidden") && mj["hidden"].is_boolean())
+            out.hidden = mj["hidden"].get<bool>();
+        if (mj.contains("order") && mj["order"].is_number_integer())
+            out.order = mj["order"].get<int>();
+    }
+    catch (...)
+    {
+    }
+    return out;
+}
+
+struct RawCharacterRecord
+{
+    CharacterEntry entry;
+    std::string group_id;
+    std::string variant_id;
+    bool standalone{false};
+};
+
 } // namespace
 
 const std::filesystem::path& BackgroundEntry::path() const noexcept
@@ -189,193 +297,405 @@ AssetCatalog AssetCatalog::scan(const fs::path& assets_dir)
 {
     AssetCatalog catalog;
     catalog.assets_root = assets_dir;
-    const fs::path characters_dir = assets_dir / "characters";
 
-    // 优先读取统一的中文名称配置文件 assets/names.json，并完全兼容旧版分散字典文件。
-    const auto unified_names = load_unified_names(assets_dir / "names.json");
-    const auto legacy_group_names = load_zh_cn_dict(characters_dir / "groups.json");
-    const auto legacy_char_names = load_zh_cn_dict(characters_dir / "characters.json");
-
-    const auto resolve_group_title = [&](const std::string& id) -> std::string
+    auto unified = load_unified_names(assets_dir / "names.json");
+    if (unified.invalid_assets_version)
     {
-        if (auto it = unified_names.character_groups.find(id);
-            it != unified_names.character_groups.end() && !it->second.empty())
-            return it->second;
-        if (auto it = legacy_group_names.find(id);
-            it != legacy_group_names.end() && !it->second.empty())
-            return it->second;
-        return default_group_title(id);
+        catalog.version_error = "资源包配置 names.json 中的 assets_version 字段类型非法。";
+        return catalog;
+    }
+    if (unified.has_assets_version)
+    {
+        catalog.assets_version = unified.assets_version;
+        if (unified.assets_version != kEngineVersion)
+        {
+            catalog.version_error = std::string("资源包版本不匹配：当前程序版本为 ") +
+                                    kEngineVersion + "，检测到 assets 版本为 " +
+                                    unified.assets_version + "，请下载或使用匹配的 " +
+                                    kEngineVersion + " 版本 assets 资源包。";
+            return catalog;
+        }
+    }
+    else if (unified.has_names_file && unified.schema_version >= 2)
+    {
+        catalog.version_error = std::string("资源包配置缺少 assets_version 字段，当前程序要求匹配的 ") +
+                                kEngineVersion + " 版本 assets 资源包。";
+        return catalog;
+    }
+
+    const fs::path characters_dir = assets_dir / "characters";
+    const fs::path backgrounds_dir = assets_dir / "backgrounds";
+
+    // 支持在大类目录内放置独立的局部 names.json（根级 names.json 优先级更高），方便后续直接拖入新大类模型包。
+    const auto merge_local_category_names = [&](const std::string& cat_id, const fs::path& dir)
+    {
+        Json local_j;
+        if (read_json_file(dir / "names.json", local_j) && local_j.is_object())
+        {
+            auto& cat = unified.categories[cat_id];
+            parse_category_names_object(local_j, cat, false);
+            if (cat.title.empty())
+                cat.title = cat_id;
+        }
     };
 
     if (fs::exists(characters_dir))
-        for (const auto& char_entry : fs::directory_iterator(characters_dir))
-        {
-            if (!char_entry.is_directory())
-                continue;
-            const auto char_dir = char_entry.path();
-            const std::string char_id = char_dir.filename().string();
-            for (const auto& variant_entry : fs::directory_iterator(char_dir))
-            {
-                if (!variant_entry.is_directory())
-                    continue;
-                const auto variant_dir = variant_entry.path();
-                const std::string variant_id = variant_dir.filename().string();
-                if (variant_id == "audio")
-                    continue;
-                const auto model = variant_dir / "model.nkm";
-                const auto session = variant_dir / "session.nks.json";
-                if (!fs::exists(model) || !fs::exists(session))
-                    continue;
-                const std::string two_layer_path = char_id + "/" + variant_id;
-                catalog.characters.push_back({two_layer_path, model, session, variant_dir});
-                auto& ch = catalog.characters.back();
-
-                std::string meta_display_name;
-                Json mj;
-                if (read_json_file(variant_dir / "meta.json", mj) && mj.is_object())
-                {
-                    try
-                    {
-                        if (mj.contains("cutoff_y"))
-                        {
-                            ch.cutoff_y = mj["cutoff_y"].get<float>();
-                            ch.has_cutoff = true;
-                        }
-                        if (mj.contains("display_name"))
-                            meta_display_name = parse_zh_cn_name(mj["display_name"]);
-                        if (mj.contains("hidden") && mj["hidden"].is_boolean())
-                            ch.hidden = mj["hidden"].get<bool>();
-                        if (mj.contains("order") && mj["order"].is_number_integer())
-                            ch.order = mj["order"].get<int>();
-                    }
-                    catch (...)
-                    {
-                    }
-                }
-
-                if (auto it_unified = unified_names.characters.find(two_layer_path);
-                    it_unified != unified_names.characters.end() && !it_unified->second.empty())
-                {
-                    ch.display_name = it_unified->second;
-                }
-                else if (!meta_display_name.empty())
-                {
-                    ch.display_name = std::move(meta_display_name);
-                }
-                else if (auto it_legacy = legacy_char_names.find(two_layer_path);
-                         it_legacy != legacy_char_names.end() && !it_legacy->second.empty())
-                {
-                    ch.display_name = it_legacy->second;
-                }
-                if (ch.display_name.empty())
-                    ch.display_name = two_layer_path;
-            }
-        }
-
-    std::sort(catalog.characters.begin(), catalog.characters.end(),
-              [](const auto& a, const auto& b)
-              {
-                  const auto a_group = a.name.substr(0, a.name.find('/'));
-                  const auto b_group = b.name.substr(0, b.name.find('/'));
-                  if (a_group != b_group)
-                      return a_group < b_group;
-                  if (a.order != b.order)
-                      return a.order < b.order;
-                  return a.name < b.name;
-              });
-
-    std::unordered_map<std::string, std::size_t> group_index;
-    for (std::size_t i = 0; i < catalog.characters.size(); ++i)
     {
-        const auto& ch = catalog.characters[i];
-        if (ch.hidden)
-            continue;
-        const auto slash = ch.name.find('/');
-        const std::string group_id =
-            (slash != std::string::npos) ? ch.name.substr(0, slash) : ch.name;
-        if (group_index.find(group_id) == group_index.end())
+        for (const auto& d1 : fs::directory_iterator(characters_dir))
+            if (d1.is_directory())
+                merge_local_category_names(d1.path().filename().string(), d1.path());
+    }
+    if (fs::exists(backgrounds_dir))
+    {
+        for (const auto& d1 : fs::directory_iterator(backgrounds_dir))
         {
-            group_index[group_id] = catalog.character_groups.size();
-            CharacterGroup group;
-            group.id = group_id;
-            group.title = resolve_group_title(group_id);
-            catalog.character_groups.push_back(std::move(group));
+            if (d1.is_directory() && d1.path().filename().string() != "dynamic")
+                merge_local_category_names(d1.path().filename().string(), d1.path());
         }
-        auto& group = catalog.character_groups[group_index[group_id]];
-        const std::string variant_id =
-            (slash != std::string::npos) ? ch.name.substr(slash + 1) : ch.name;
-        const std::string sub_label =
-            (ch.display_name != ch.name && !ch.display_name.empty()) ? ch.display_name : variant_id;
-        group.items.push_back({static_cast<int>(i), ch.name, sub_label, variant_id});
     }
 
-    const fs::path backgrounds_dir = assets_dir / "backgrounds";
+    const auto legacy_group_names = load_zh_cn_dict(characters_dir / "groups.json");
+    const auto legacy_char_names = load_zh_cn_dict(characters_dir / "characters.json");
+
+    const auto resolve_category_title = [&](const std::string& cat_id) -> std::string
+    {
+        if (cat_id.empty())
+            return {};
+        if (auto it = unified.categories.find(cat_id);
+            it != unified.categories.end() && !it->second.title.empty())
+            return it->second.title;
+        return cat_id;
+    };
+
+    const auto resolve_group_title =
+        [&](const std::string& cat_id, const std::string& group_id) -> std::string
+    {
+        if (!cat_id.empty())
+        {
+            if (auto cit = unified.categories.find(cat_id); cit != unified.categories.end())
+            {
+                if (auto git = cit->second.character_groups.find(group_id);
+                    git != cit->second.character_groups.end() && !git->second.empty())
+                    return git->second;
+            }
+        }
+        if (auto it = unified.root.character_groups.find(group_id);
+            it != unified.root.character_groups.end() && !it->second.empty())
+            return it->second;
+        if (auto it = legacy_group_names.find(group_id);
+            it != legacy_group_names.end() && !it->second.empty())
+            return it->second;
+        return default_group_title(group_id);
+    };
+
+    const auto resolve_character_display = [&](const std::string& cat_id,
+                                               const std::string& two_layer_key,
+                                               const std::string& full_key,
+                                               const std::string& meta_display) -> std::string
+    {
+        if (!cat_id.empty())
+        {
+            if (auto cit = unified.categories.find(cat_id); cit != unified.categories.end())
+            {
+                for (const std::string& k : {two_layer_key, full_key})
+                {
+                    if (auto it = cit->second.characters.find(k);
+                        it != cit->second.characters.end() && !it->second.empty())
+                        return it->second;
+                }
+            }
+        }
+        for (const std::string& k : {full_key, two_layer_key})
+        {
+            if (auto it = unified.root.characters.find(k);
+                it != unified.root.characters.end() && !it->second.empty())
+                return it->second;
+        }
+        if (!meta_display.empty())
+            return meta_display;
+        for (const std::string& k : {full_key, two_layer_key})
+        {
+            if (auto it = legacy_char_names.find(k);
+                it != legacy_char_names.end() && !it->second.empty())
+                return it->second;
+        }
+        return {};
+    };
+
+    std::vector<RawCharacterRecord> records;
+    if (fs::exists(characters_dir))
+    {
+        for (const auto& d1_entry : fs::directory_iterator(characters_dir))
+        {
+            if (!d1_entry.is_directory())
+                continue;
+            const fs::path d1_path = d1_entry.path();
+            const std::string d1_name = d1_path.filename().string();
+            if (d1_name == "audio")
+                continue;
+            const bool d1_explicit_category =
+                unified.categories.contains(d1_name) || fs::exists(d1_path / "names.json") ||
+                fs::exists(d1_path / "category.json");
+
+            for (const auto& d2_entry : fs::directory_iterator(d1_path))
+            {
+                if (!d2_entry.is_directory())
+                    continue;
+                const fs::path d2_path = d2_entry.path();
+                const std::string d2_name = d2_path.filename().string();
+                if (d2_name == "audio")
+                    continue;
+
+                const fs::path d2_model = d2_path / "model.nkm";
+                const fs::path d2_session = d2_path / "session.nks.json";
+                if (fs::exists(d2_model) && fs::exists(d2_session))
+                {
+                    // 二级目录模型：若父目录是已注册大类，则视为该大类下的独立单套模型；否则兼容旧版无大类目录结构。
+                    RawCharacterRecord rec;
+                    const auto meta = read_variant_meta(d2_path / "meta.json");
+                    if (d1_explicit_category)
+                    {
+                        rec.entry = CharacterEntry{d1_name + "/" + d2_name, d2_model, d2_session,
+                                                   d2_path};
+                        rec.entry.category_id = d1_name;
+                        rec.entry.role_directory =
+                            fs::exists(d1_path / "audio") ? d1_path : d2_path;
+                        rec.group_id = d2_name;
+                        rec.variant_id = d2_name;
+                        rec.standalone = true;
+                        rec.entry.display_name = resolve_character_display(
+                            d1_name, d2_name, rec.entry.name, meta.display_name);
+                        if (rec.entry.display_name.empty())
+                            rec.entry.display_name = resolve_group_title(d1_name, d2_name);
+                    }
+                    else
+                    {
+                        const std::string two_layer = d1_name + "/" + d2_name;
+                        rec.entry = CharacterEntry{two_layer, d2_model, d2_session, d2_path};
+                        rec.entry.category_id.clear();
+                        rec.entry.role_directory = d1_path;
+                        rec.group_id = d1_name;
+                        rec.variant_id = d2_name;
+                        rec.standalone = false;
+                        rec.entry.display_name =
+                            resolve_character_display({}, two_layer, two_layer, meta.display_name);
+                        if (rec.entry.display_name.empty())
+                            rec.entry.display_name = two_layer;
+                    }
+                    rec.entry.cutoff_y = meta.cutoff_y;
+                    rec.entry.has_cutoff = meta.has_cutoff;
+                    rec.entry.hidden = meta.hidden;
+                    rec.entry.order = meta.order;
+                    records.push_back(std::move(rec));
+                    continue;
+                }
+
+                // 三级目录模型：characters/<大类>/<角色>/<服装>/{model.nkm, session.nks.json}
+                for (const auto& d3_entry : fs::directory_iterator(d2_path))
+                {
+                    if (!d3_entry.is_directory())
+                        continue;
+                    const fs::path d3_path = d3_entry.path();
+                    const std::string d3_name = d3_path.filename().string();
+                    if (d3_name == "audio")
+                        continue;
+                    const fs::path d3_model = d3_path / "model.nkm";
+                    const fs::path d3_session = d3_path / "session.nks.json";
+                    if (!fs::exists(d3_model) || !fs::exists(d3_session))
+                        continue;
+
+                    RawCharacterRecord rec;
+                    const std::string two_layer = d2_name + "/" + d3_name;
+                    const std::string full_name = d1_name + "/" + two_layer;
+                    const auto meta = read_variant_meta(d3_path / "meta.json");
+                    rec.entry = CharacterEntry{full_name, d3_model, d3_session, d3_path};
+                    rec.entry.category_id = d1_name;
+                    rec.entry.role_directory = d2_path;
+                    rec.entry.cutoff_y = meta.cutoff_y;
+                    rec.entry.has_cutoff = meta.has_cutoff;
+                    rec.entry.hidden = meta.hidden;
+                    rec.entry.order = meta.order;
+                    rec.group_id = d2_name;
+                    rec.variant_id = d3_name;
+                    rec.standalone = false;
+                    rec.entry.display_name = resolve_character_display(
+                        d1_name, two_layer, full_name, meta.display_name);
+                    if (rec.entry.display_name.empty())
+                        rec.entry.display_name = full_name;
+                    records.push_back(std::move(rec));
+                }
+            }
+        }
+    }
+
+    std::sort(records.begin(), records.end(),
+              [](const RawCharacterRecord& a, const RawCharacterRecord& b)
+              {
+                  if (a.entry.category_id != b.entry.category_id)
+                      return a.entry.category_id < b.entry.category_id;
+                  if (a.group_id != b.group_id)
+                      return a.group_id < b.group_id;
+                  if (a.entry.order != b.entry.order)
+                      return a.entry.order < b.entry.order;
+                  return a.entry.name < b.entry.name;
+              });
+
+    catalog.characters.reserve(records.size());
+    std::unordered_map<std::string, std::size_t> char_cat_index;
+    std::unordered_map<std::string, std::size_t> char_group_index;
+    for (std::size_t i = 0; i < records.size(); ++i)
+    {
+        auto& rec = records[i];
+        catalog.characters.push_back(rec.entry);
+        const auto& ch = catalog.characters.back();
+        if (ch.hidden)
+            continue;
+
+        const std::string& cat_id = ch.category_id;
+        auto [cat_it, cat_inserted] =
+            char_cat_index.try_emplace(cat_id, catalog.character_categories.size());
+        if (cat_inserted)
+        {
+            CharacterCategory cat;
+            cat.id = cat_id;
+            cat.title = resolve_category_title(cat_id);
+            catalog.character_categories.push_back(std::move(cat));
+        }
+
+        const std::string group_key = cat_id + "\n" + rec.group_id;
+        auto [grp_it, grp_inserted] =
+            char_group_index.try_emplace(group_key, catalog.character_groups.size());
+        if (grp_inserted)
+        {
+            CharacterGroup grp;
+            grp.id = rec.group_id;
+            grp.category_id = cat_id;
+            grp.title = resolve_group_title(cat_id, rec.group_id);
+            grp.standalone = rec.standalone;
+            const std::size_t g_idx = catalog.character_groups.size();
+            catalog.character_groups.push_back(std::move(grp));
+            catalog.character_categories[cat_it->second].group_indices.push_back(g_idx);
+        }
+        else if (!rec.standalone)
+        {
+            catalog.character_groups[grp_it->second].standalone = false;
+        }
+
+        auto& group = catalog.character_groups[grp_it->second];
+        const std::string sub_label =
+            (ch.display_name != ch.name && !ch.display_name.empty()) ? ch.display_name
+                                                                     : rec.variant_id;
+        group.items.push_back({static_cast<int>(i), ch.name, sub_label, rec.variant_id});
+    }
+
     if (!fs::exists(backgrounds_dir))
         return catalog;
 
-    const auto legacy_bg_names = load_zh_cn_dict(backgrounds_dir / "background.json");
-    for (const auto& entry : fs::directory_iterator(backgrounds_dir))
+    const auto scan_background_scope = [&](const std::string& cat_id, const fs::path& scope_dir)
     {
-        if (!entry.is_regular_file())
-            continue;
-        const auto path = entry.path();
-        const auto ext = path.extension().string();
-        if (ext != ".png" && ext != ".PNG")
-            continue;
-        const auto stem = path.stem().string();
-        std::string display = lookup_background_name(unified_names.backgrounds, stem);
-        if (display.empty())
-            display = lookup_background_name(legacy_bg_names, stem);
-        if (display.empty())
-            display = stem;
-        catalog.backgrounds.push_back({stem, std::move(display), path});
-    }
+        const auto legacy_bg_names = load_zh_cn_dict(scope_dir / "background.json");
+        std::unordered_map<std::string, fs::path> static_files;
+        for (const auto& entry : fs::directory_iterator(scope_dir))
+        {
+            if (!entry.is_regular_file())
+                continue;
+            const fs::path path = entry.path();
+            const std::string ext = path.extension().string();
+            if (!is_bg_texture_extension(ext))
+                continue;
+            const std::string stem = path.stem().string();
+            auto it = static_files.find(stem);
+            if (it == static_files.end() || is_bc7_extension(ext))
+                static_files[stem] = path;
+        }
 
-    const auto dynamic_dir = backgrounds_dir / "dynamic";
-    if (fs::exists(dynamic_dir))
-    {
+        for (const auto& [stem, path] : static_files)
+        {
+            std::string display;
+            if (!cat_id.empty())
+            {
+                if (auto cit = unified.categories.find(cat_id); cit != unified.categories.end())
+                    display = lookup_background_name(cit->second.backgrounds, stem);
+            }
+            if (display.empty())
+                display = lookup_background_name(unified.root.backgrounds, stem);
+            if (display.empty())
+                display = lookup_background_name(legacy_bg_names, stem);
+            if (display.empty())
+                display = stem;
+
+            BackgroundEntry bg{cat_id.empty() ? stem : (cat_id + "/" + stem), std::move(display),
+                               path};
+            bg.category_id = cat_id;
+            catalog.backgrounds.push_back(std::move(bg));
+        }
+
+        const fs::path dynamic_dir = scope_dir / "dynamic";
+        if (!fs::exists(dynamic_dir) || !fs::is_directory(dynamic_dir))
+            return;
+
         const auto legacy_dyn_names = load_zh_cn_dict(dynamic_dir / "background.json");
         for (const auto& group_entry : fs::directory_iterator(dynamic_dir))
         {
             if (!group_entry.is_directory())
                 continue;
-            const auto group_dir = group_entry.path();
+            const fs::path group_dir = group_entry.path();
             const std::string group_id = group_dir.filename().string();
             Json cj;
             if (!read_json_file(group_dir / "config.json", cj) || !cj.is_object())
                 continue;
             if (!cj.contains("phases") || !cj["phases"].is_array())
                 continue;
+
             BackgroundEntry bg;
-            bg.name = group_id;
+            bg.name = cat_id.empty() ? group_id : (cat_id + "/" + group_id);
+            bg.category_id = cat_id;
             bg.type = BackgroundType::Dynamic;
-            if (auto it_dyn = unified_names.dynamic_backgrounds.find(group_id);
-                it_dyn != unified_names.dynamic_backgrounds.end() && !it_dyn->second.empty())
+
+            if (!cat_id.empty())
             {
-                bg.display_name = it_dyn->second;
+                if (auto cit = unified.categories.find(cat_id); cit != unified.categories.end())
+                {
+                    if (auto dit = cit->second.dynamic_backgrounds.find(group_id);
+                        dit != cit->second.dynamic_backgrounds.end() && !dit->second.empty())
+                        bg.display_name = dit->second;
+                    else if (auto bit = cit->second.backgrounds.find(group_id);
+                             bit != cit->second.backgrounds.end() && !bit->second.empty())
+                        bg.display_name = bit->second;
+                }
             }
-            else if (auto it_bg = unified_names.backgrounds.find(group_id);
-                     it_bg != unified_names.backgrounds.end() && !it_bg->second.empty())
+            if (bg.display_name.empty())
             {
-                bg.display_name = it_bg->second;
+                if (auto it_dyn = unified.root.dynamic_backgrounds.find(group_id);
+                    it_dyn != unified.root.dynamic_backgrounds.end() && !it_dyn->second.empty())
+                    bg.display_name = it_dyn->second;
+                else if (auto it_bg = unified.root.backgrounds.find(group_id);
+                         it_bg != unified.root.backgrounds.end() && !it_bg->second.empty())
+                    bg.display_name = it_bg->second;
+                else if (auto it_leg = legacy_dyn_names.find(group_id);
+                         it_leg != legacy_dyn_names.end() && !it_leg->second.empty())
+                    bg.display_name = it_leg->second;
+                else
+                    bg.display_name = group_id;
             }
-            else if (auto it_leg = legacy_dyn_names.find(group_id);
-                     it_leg != legacy_dyn_names.end() && !it_leg->second.empty())
-            {
-                bg.display_name = it_leg->second;
-            }
-            else
-            {
-                bg.display_name = group_id;
-            }
+
             if (cj.contains("transition_seconds") && cj["transition_seconds"].is_number())
                 bg.transition_seconds = cj["transition_seconds"].get<float>();
+
             for (const auto& phase : cj["phases"])
             {
                 if (!phase.contains("image") || !phase["image"].is_string())
                     continue;
+                fs::path img_path = group_dir / phase["image"].get<std::string>();
+                if (!fs::exists(img_path) && img_path.extension() == ".png")
+                {
+                    fs::path bc7_alt = img_path;
+                    bc7_alt.replace_extension(".bc7");
+                    if (fs::exists(bc7_alt))
+                        img_path = std::move(bc7_alt);
+                }
                 BackgroundPhase bp;
-                bp.image = group_dir / phase["image"].get<std::string>();
+                bp.image = std::move(img_path);
                 if (phase.contains("start") && phase["start"].is_string())
                     bp.start_minutes = parse_hhmm(phase["start"].get<std::string>());
                 bg.phases.push_back(std::move(bp));
@@ -386,25 +706,79 @@ AssetCatalog AssetCatalog::scan(const fs::path& assets_dir)
                       [](const auto& a, const auto& b) { return a.start_minutes < b.start_minutes; });
             catalog.backgrounds.push_back(std::move(bg));
         }
+    };
+
+    // 扫描根级（兼容旧测试夹具）与大类级 backgrounds/<category_id>/ 目录。
+    scan_background_scope({}, backgrounds_dir);
+    for (const auto& sub : fs::directory_iterator(backgrounds_dir))
+    {
+        if (!sub.is_directory())
+            continue;
+        const std::string cat_id = sub.path().filename().string();
+        if (cat_id == "dynamic")
+            continue;
+        scan_background_scope(cat_id, sub.path());
     }
 
     std::sort(catalog.backgrounds.begin(), catalog.backgrounds.end(),
-              [](const auto& a, const auto& b) { return a.name < b.name; });
+              [](const BackgroundEntry& a, const BackgroundEntry& b)
+              {
+                  if (a.category_id != b.category_id)
+                      return a.category_id < b.category_id;
+                  return a.name < b.name;
+              });
+
+    std::unordered_map<std::string, std::size_t> bg_cat_index;
+    for (std::size_t i = 0; i < catalog.backgrounds.size(); ++i)
+    {
+        const auto& bg = catalog.backgrounds[i];
+        auto [it, inserted] =
+            bg_cat_index.try_emplace(bg.category_id, catalog.background_categories.size());
+        if (inserted)
+        {
+            BackgroundCategory bcat;
+            bcat.id = bg.category_id;
+            bcat.title = resolve_category_title(bg.category_id);
+            catalog.background_categories.push_back(std::move(bcat));
+        }
+        auto& bcat = catalog.background_categories[it->second];
+        if (bg.type == BackgroundType::Dynamic)
+            bcat.dynamic_indices.push_back(static_cast<int>(i));
+        else
+            bcat.static_indices.push_back(static_cast<int>(i));
+    }
+
     return catalog;
 }
 
 const CharacterEntry* AssetCatalog::find_character(const std::string& name) const
 {
+    if (name.empty())
+        return nullptr;
     for (const auto& c : characters)
         if (c.name == name)
+            return &c;
+    // 无损兼容升级前旧版 panel.json 中未带大类前缀的 "vanilla/pajama" 路径。
+    const std::string suffix = "/" + name;
+    for (const auto& c : characters)
+        if (c.name.size() > suffix.size() &&
+            c.name.compare(c.name.size() - suffix.size(), suffix.size(), suffix) == 0)
             return &c;
     return nullptr;
 }
 
 const BackgroundEntry* AssetCatalog::find_background(const std::string& name) const
 {
+    if (name.empty())
+        return nullptr;
     for (const auto& b : backgrounds)
         if (b.name == name)
+            return &b;
+    // 无损兼容升级前旧版 panel.json 中未带大类前缀的 "BG_07A" 背景名。
+    const std::string suffix = "/" + name;
+    for (const auto& b : backgrounds)
+        if (b.name.size() > suffix.size() &&
+            b.name.compare(b.name.size() - suffix.size(), suffix.size(), suffix) == 0)
             return &b;
     return nullptr;
 }

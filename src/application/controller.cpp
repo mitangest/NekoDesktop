@@ -128,7 +128,7 @@ WallpaperController::~WallpaperController() = default;
 bool WallpaperController::scan_assets(const fs::path& assets_dir)
 {
     catalog_ = AssetCatalog::scan(assets_dir);
-    return !catalog_.characters.empty();
+    return catalog_.version_error.empty() && !catalog_.characters.empty();
 }
 
 const AssetCatalog& WallpaperController::catalog() const noexcept
@@ -315,6 +315,27 @@ CandidateCpu WallpaperController::load_candidate_cpu(const CharacterEntry& entry
                 "; geometry=" + std::to_string(static_cast<int>(geometry.error)) +
                 "; node=" + std::string(program.playback().scene().node_label(geometry.node)));
         };
+        const auto& scene = program.playback().scene();
+        for (const auto& texture : scene.textures())
+        {
+            auto loaded =
+                asset_io::load_model_texture(entry.model_path.parent_path() / texture.path);
+            if (!loaded.ok)
+                throw std::runtime_error(loaded.error);
+            if (loaded.region.source_width != texture.width ||
+                loaded.region.source_height != texture.height)
+                throw std::runtime_error(texture.path + ": texture dimensions disagree with scene");
+            if (loaded.alpha_grid.valid())
+                result.instance->set_texture_alpha_grid(texture.id, loaded.alpha_grid);
+            CandidateTexture ct;
+            ct.id = texture.id;
+            ct.is_bc7 = loaded.is_bc7;
+            ct.bc7 = std::move(loaded.bc7);
+            ct.image = std::move(loaded.rgba);
+            ct.region = loaded.region;
+            ct.alpha_grid = std::move(loaded.alpha_grid);
+            result.textures.push_back(std::move(ct));
+        }
         check(result.instance->set_origin(cfg.origin));
         check(result.instance->set_scale(cfg.scale));
         check(result.instance->start());
@@ -322,7 +343,9 @@ CandidateCpu WallpaperController::load_candidate_cpu(const CharacterEntry& entry
         if (cfg.audio == AudioMode::Device && !program.audio_paths().empty())
         {
             const auto session_dir = entry.session_path.parent_path();
-            const auto role_dir = fs::canonical(session_dir).parent_path();
+            const auto role_dir = !entry.role_directory.empty()
+                                      ? fs::canonical(entry.role_directory)
+                                      : fs::canonical(session_dir).parent_path();
             for (const auto& path : program.audio_paths())
             {
                 auto clip = asset_io::load_flac(resolve_audio_path(session_dir, role_dir, path));
@@ -330,17 +353,6 @@ CandidateCpu WallpaperController::load_candidate_cpu(const CharacterEntry& entry
                     throw std::runtime_error(clip.error);
                 result.audio_clips.push_back(std::move(clip.clip));
             }
-        }
-        const auto& scene = program.playback().scene();
-        for (const auto& texture : scene.textures())
-        {
-            auto image = asset_io::load_cropped_png(entry.model_path.parent_path() / texture.path);
-            if (!image.ok)
-                throw std::runtime_error(image.error);
-            if (image.region.source_width != texture.width ||
-                image.region.source_height != texture.height)
-                throw std::runtime_error(texture.path + ": PNG dimensions disagree with scene");
-            result.textures.push_back({texture.id, std::move(image.image), image.region});
         }
         result.ok = true;
     }

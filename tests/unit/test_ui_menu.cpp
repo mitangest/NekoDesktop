@@ -181,6 +181,7 @@ TEST_CASE("Expanding a long drawer preserves free sidebar placement", "[ui_menu]
     auto catalog = fixture.controller.catalog();
     catalog.character_groups.front().items.resize(50);
     auto& sidebar = fixture.menu.sidebar;
+    sidebar.expanded_char_group = 0;
     sidebar.is_free = true;
     sidebar.x = 300.0f;
     sidebar.y = 600.0f;
@@ -224,6 +225,7 @@ TEST_CASE("Sidebar height follows four fifths of the output on resize", "[ui_men
     catalog.character_groups.front().items.resize(50);
     auto& sidebar = fixture.menu.sidebar;
     sidebar.expanded_drawer = 0;
+    sidebar.expanded_char_group = 0;
     for (const int height : {1080, 720, 480, 80, 55, 32, 0})
     {
         CAPTURE(height);
@@ -261,6 +263,7 @@ TEST_CASE("Sidebar scroll keeps the header and project footer fixed", "[ui_menu]
     catalog.character_groups.front().items.resize(50);
     auto& sidebar = fixture.menu.sidebar;
     sidebar.expanded_drawer = 0;
+    sidebar.expanded_char_group = 0;
     fixture.render(catalog);
     const float footer_top = sidebar.y + sidebar.height - 34.0f;
     const auto text_y = [&](const char* label)
@@ -270,7 +273,7 @@ TEST_CASE("Sidebar scroll keeps the header and project footer fixed", "[ui_menu]
         return call->y;
     };
     const float title_y = text_y("NekoDesktop");
-    const float footer_y = text_y("NekoDesktop · mitang");
+    const float footer_y = text_y("NekoDesktop v0.9.0 · mitang");
     const float first_group_y = text_y("巧克力");
     REQUIRE(footer_y >= footer_top);
     REQUIRE(footer_y + 12.0f <= sidebar.y + sidebar.height);
@@ -281,8 +284,11 @@ TEST_CASE("Sidebar scroll keeps the header and project footer fixed", "[ui_menu]
         REQUIRE(sidebar.scroll_y > 0.0f);
         REQUIRE(sidebar.scroll_y < 1000000.0f);
         REQUIRE(text_y("NekoDesktop") == title_y);
-        REQUIRE(text_y("NekoDesktop · mitang") == footer_y);
-        REQUIRE(text_y("巧克力") == first_group_y - sidebar.scroll_y);
+        REQUIRE(text_y("NekoDesktop v0.9.0 · mitang") == footer_y);
+        if (scroll == 64.0f)
+            REQUIRE(text_y("巧克力") == first_group_y - sidebar.scroll_y);
+        else
+            REQUIRE_FALSE(fixture.painter.contains("巧克力"));
         const auto& clip = fixture.painter.clips.back();
         REQUIRE(clip.y == sidebar.y + 44.0f);
         REQUIRE(clip.y + clip.h == footer_top);
@@ -305,6 +311,7 @@ TEST_CASE("Only the sidebar choice area responds to the scroll wheel", "[ui_menu
     catalog.character_groups.front().items.resize(50);
     auto& sidebar = fixture.menu.sidebar;
     sidebar.expanded_drawer = 0;
+    sidebar.expanded_char_group = 0;
     fixture.render(catalog);
     const float x = sidebar.x + 100.0f;
     const auto scroll_at = [&](float px, float py, double delta)
@@ -330,12 +337,13 @@ TEST_CASE("Fixed sidebar footer blocks clicks on the choices beneath it", "[ui_m
     MenuFixture fixture;
     fixture.painter.vh = 480;
     auto catalog = fixture.controller.catalog();
-    catalog.character_groups.front().items.resize(8);
+    catalog.character_groups.front().items.resize(7);
     auto& sidebar = fixture.menu.sidebar;
     sidebar.expanded_drawer = 0;
+    sidebar.expanded_char_group = 0;
     fixture.render(catalog);
 
-    const float header_y = sidebar.y + 44.0f + 42.0f + 8.0f * 34.0f;
+    const float header_y = sidebar.y + 44.0f + 42.0f + 34.0f + 7.0f * 34.0f;
     REQUIRE(header_y > sidebar.y + sidebar.height - 34.0f);
     REQUIRE(header_y + 21.0f < sidebar.y + sidebar.height);
     fixture.ctx.mouse_move(sidebar.x + 100.0f, header_y + 21.0f);
@@ -360,6 +368,7 @@ TEST_CASE("Sidebar renders Simplified Chinese strings and omits language switche
     const int settings_drawer = 2;
 
     fixture.click_drawer(settings_drawer);
+    REQUIRE(fixture.painter.contains("角色选择"));
     REQUIRE(fixture.painter.contains("背景选择"));
     REQUIRE(fixture.painter.contains("设置"));
     REQUIRE(fixture.painter.contains("自适应帧率"));
@@ -380,10 +389,13 @@ TEST_CASE("Sidebar renders Simplified Chinese strings and omits language switche
     REQUIRE_FALSE(fixture.painter.contains("繁體中文"));
     REQUIRE_FALSE(fixture.painter.contains("日本語"));
 
+    const auto char_pos = fixture.painter.index_of("角色选择");
     const auto background_pos = fixture.painter.index_of("背景选择");
     const auto settings_pos = fixture.painter.index_of("设置");
+    REQUIRE(char_pos != std::string::npos);
     REQUIRE(background_pos != std::string::npos);
     REQUIRE(settings_pos != std::string::npos);
+    REQUIRE(char_pos < background_pos);
     REQUIRE(background_pos < settings_pos);
 
     fixture.click_drawer(background_drawer);
@@ -392,6 +404,8 @@ TEST_CASE("Sidebar renders Simplified Chinese strings and omits language switche
 
     fixture.click_drawer(0);
     REQUIRE(fixture.painter.contains("巧克力"));
+    fixture.menu.sidebar.expanded_char_group = 0;
+    fixture.render();
     REQUIRE(fixture.painter.contains("日常·原版"));
 }
 
@@ -515,7 +529,7 @@ TEST_CASE("Footer centering follows initialization of the same font object", "[u
     if (!metrics.init("", 24))
         SKIP("No system font available for footer metric integration");
     fixture.render();
-    const char* footer = "NekoDesktop · mitang";
+    const char* footer = "NekoDesktop v0.9.0 · mitang";
     const auto* label = fixture.painter.find(footer);
     REQUIRE(label);
     const auto width = metrics.text_width(footer, 12);
@@ -836,4 +850,123 @@ TEST_CASE("Minimum FPS slider defaults to 45 FPS, clamps to 15..120, and persist
         bad << R"({"version":1,"min_fps":121})";
     }
     REQUIRE_THROWS_AS(nekomote::application::WallpaperConfig::load(path), std::invalid_argument);
+}
+
+TEST_CASE("Categorized nekopara and custom packs fold cleanly in character and background drawers",
+          "[ui_menu][catalog]")
+{
+    const fs::path root =
+        fs::temp_directory_path() /
+        ("nekomote-cat-menu-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(root / "characters" / "nekopara" / "chocola" / "maid");
+    fs::create_directories(root / "characters" / "custom_pack" / "my_heroine");
+    fs::create_directories(root / "backgrounds" / "nekopara" / "dynamic" / "BG_01");
+    fs::create_directories(root / "backgrounds" / "custom_pack");
+
+    std::ofstream(root / "characters" / "nekopara" / "chocola" / "maid" / "model.nkm").put('x');
+    std::ofstream(root / "characters" / "nekopara" / "chocola" / "maid" / "session.nks.json")
+        .put('x');
+    std::ofstream(root / "characters" / "custom_pack" / "my_heroine" / "model.nkm").put('x');
+    std::ofstream(root / "characters" / "custom_pack" / "my_heroine" / "session.nks.json").put('x');
+    std::ofstream(root / "backgrounds" / "nekopara" / "BG_07A.bc7").put('x');
+    std::ofstream(root / "backgrounds" / "nekopara" / "dynamic" / "BG_01" / "A.bc7").put('x');
+    {
+        std::ofstream f(root / "backgrounds" / "nekopara" / "dynamic" / "BG_01" / "config.json");
+        f << R"({"phases":[{"image":"A.bc7","start":"06:00"}]})";
+    }
+    std::ofstream(root / "backgrounds" / "custom_pack" / "room.png").put('x');
+    {
+        std::ofstream f(root / "names.json");
+        f << R"({
+  "version": 2,
+  "assets_version": "0.9.0",
+  "categories": {
+    "nekopara": {
+      "title": "nekopara",
+      "character_groups": { "chocola": "巧克力" },
+      "characters": { "chocola/maid": "女仆·原版" },
+      "backgrounds": { "BG_07A": "八景岛水族馆广场" },
+      "dynamic_backgrounds": { "BG_01": "La Soleil 初版正门" }
+    },
+    "custom_pack": {
+      "title": "自制模型",
+      "characters": { "my_heroine": "看板娘一号" },
+      "backgrounds": { "room": "自制书房" }
+    }
+  }
+})";
+    }
+
+    nekomote::application::WallpaperController controller;
+    REQUIRE(controller.scan_assets(root));
+
+    RecordingPainter painter;
+    painter.vh = 1400;
+    Context ctx;
+    ctx.init(&painter);
+    MenuState menu;
+    menu.sidebar.open = true;
+    menu.sidebar.animation = 1.0f;
+    menu.can_exit = true;
+
+    const auto render = [&]
+    {
+        painter.texts.clear();
+        painter.rects.clear();
+        painter.clips.clear();
+        build_sidebar(ctx, painter, controller.catalog(), controller, menu, painter.vh);
+        ctx.end_frame();
+    };
+    const auto click_text = [&](const char* label)
+    {
+        const auto* call = painter.find(label);
+        REQUIRE(call != nullptr);
+        ctx.mouse_move(call->x + 12.0f, call->y + 6.0f);
+        ctx.mouse_button(0, 1);
+        render();
+        ctx.mouse_button(0, 0);
+        render();
+    };
+
+    // 收起状态：主面板仅展示固定顶层项，不被大量角色或背景撑长
+    render();
+    REQUIRE(painter.contains("角色选择"));
+    REQUIRE(painter.contains("背景选择"));
+    REQUIRE(painter.contains("设置"));
+    REQUIRE(painter.contains("退出程序"));
+    REQUIRE_FALSE(painter.contains("nekopara"));
+    REQUIRE_FALSE(painter.contains("巧克力"));
+
+    // 展开“角色选择” -> 仅显示两个大类折叠行
+    click_text("角色选择");
+    REQUIRE(painter.contains("nekopara"));
+    REQUIRE(painter.contains("自制模型"));
+    REQUIRE_FALSE(painter.contains("巧克力"));
+    REQUIRE_FALSE(painter.contains("看板娘一号"));
+
+    // 展开 nekopara -> 展开巧克力 -> 显示女仆·原版
+    click_text("nekopara");
+    REQUIRE(painter.contains("巧克力"));
+    REQUIRE_FALSE(painter.contains("女仆·原版"));
+    click_text("巧克力");
+    REQUIRE(painter.contains("女仆·原版"));
+
+    // 展开“自制模型”单套模型大类 -> 直接显示看板娘一号而无需多余三级折叠
+    click_text("自制模型");
+    REQUIRE(painter.contains("看板娘一号"));
+
+    // 展开“背景选择” -> 二级折叠 nekopara 与自制模型
+    click_text("背景选择");
+    REQUIRE(painter.contains("nekopara"));
+    REQUIRE(painter.contains("自制模型"));
+    REQUIRE_FALSE(painter.contains("八景岛水族馆广场"));
+
+    click_text("nekopara");
+    REQUIRE(painter.contains("固定背景"));
+    REQUIRE(painter.contains("八景岛水族馆广场"));
+    REQUIRE(painter.contains("动态背景"));
+    REQUIRE(painter.contains("La Soleil 初版正门"));
+
+    fs::remove_all(root);
 }

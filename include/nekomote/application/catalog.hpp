@@ -7,12 +7,16 @@
 namespace nekomote::application
 {
 
+inline constexpr const char* kEngineVersion = "0.9.0";
+
 struct CharacterEntry
 {
     std::string name{};
+    std::string category_id{};
     std::filesystem::path model_path{};
     std::filesystem::path session_path{};
     std::filesystem::path directory{};
+    std::filesystem::path role_directory{};
     float cutoff_y{0.0f};
     bool has_cutoff{false};
     std::string display_name{};
@@ -39,8 +43,17 @@ struct CharacterSubEntry
 struct CharacterGroup
 {
     std::string id{};
+    std::string category_id{};
     std::string title{};
+    bool standalone{false};
     std::vector<CharacterSubEntry> items{};
+};
+
+struct CharacterCategory
+{
+    std::string id{};
+    std::string title{};
+    std::vector<std::size_t> group_indices{};
 };
 
 enum class BackgroundType
@@ -58,6 +71,7 @@ struct BackgroundPhase
 struct BackgroundEntry
 {
     std::string name{};
+    std::string category_id{};
     std::string display_name{};
     BackgroundType type{BackgroundType::Static};
     std::vector<BackgroundPhase> phases{};
@@ -79,12 +93,24 @@ struct BackgroundEntry
     const std::filesystem::path& path_for_phase(std::size_t index) const noexcept;
 };
 
+struct BackgroundCategory
+{
+    std::string id{};
+    std::string title{};
+    std::vector<int> static_indices{};
+    std::vector<int> dynamic_indices{};
+};
+
 struct AssetCatalog
 {
     std::vector<CharacterEntry> characters;
     std::vector<CharacterGroup> character_groups;
+    std::vector<CharacterCategory> character_categories;
     std::vector<BackgroundEntry> backgrounds;
+    std::vector<BackgroundCategory> background_categories;
     std::filesystem::path assets_root;
+    std::string assets_version{};
+    std::string version_error{};
     static AssetCatalog scan(const std::filesystem::path& assets_dir);
     const CharacterEntry* find_character(const std::string& name) const;
     const BackgroundEntry* find_background(const std::string& name) const;

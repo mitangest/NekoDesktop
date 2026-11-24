@@ -40,6 +40,9 @@ struct SidebarState
     bool position_reset{false};
     float scroll_y{0.0f};
     int expanded_drawer{-1};
+    int expanded_char_category{-1};
+    int expanded_char_group{-1};
+    int expanded_bg_category{-1};
 };
 
 // Retain redraws through opening, closing and the icon's hover/press easing.
