@@ -917,23 +917,45 @@ RenderFrame WallpaperInstance::interpolate_character_frame(
         return raw;
     }
 
+    const auto prims = inst->playback().frame_primitives();
+    const auto capture_current = [&]()
+    {
+        subtick_.curr_vertices.assign(raw.vertices.begin(), raw.vertices.end());
+        std::size_t max_node = 0;
+        for (const auto& p : prims)
+            if (p.node.value > max_node)
+                max_node = p.node.value;
+        if (subtick_.curr_nodes.size() <= max_node)
+            subtick_.curr_nodes.resize(max_node + 1U);
+        std::fill(subtick_.curr_nodes.begin(), subtick_.curr_nodes.end(),
+                  SubtickInterpolator::NodeSlice{});
+        for (const auto& p : prims)
+        {
+            if (p.vertex_count > 0 &&
+                static_cast<std::size_t>(p.first_vertex) + p.vertex_count <=
+                    subtick_.curr_vertices.size())
+            {
+                subtick_.curr_nodes[p.node.value] = {p.first_vertex, p.vertex_count};
+            }
+        }
+    };
+
     const std::uint64_t tick = inst->playback().tick_count();
     const Vec2 cur_origin = controller_.origin();
     const float cur_scale = controller_.scale();
 
-    if (!subtick_.initialized || subtick_.session != inst ||
-        raw.vertices.size() != subtick_.curr_vertices.size() ||
-        raw.index_revision != subtick_.last_index_revision || cur_scale != subtick_.last_scale)
+    // 按场景节点 ID (NodeId) 独立匹配前后帧顶点段：眨眼/口型切换触发的 Alpha 裁剪索引重建、
+    // 局部图层显隐或左右深度重排均不会打断全身其余网格的亚帧插值，彻底根除移动与互动期抽搐。
+    if (!subtick_.initialized || subtick_.session != inst || cur_scale != subtick_.last_scale)
     {
         subtick_.session = inst;
         subtick_.last_tick = tick;
         subtick_.last_source_revision = raw.revision;
-        subtick_.last_index_revision = raw.index_revision;
         subtick_.last_origin = cur_origin;
         subtick_.last_scale = cur_scale;
-        subtick_.prev_vertices.assign(raw.vertices.begin(), raw.vertices.end());
-        subtick_.curr_vertices = subtick_.prev_vertices;
-        subtick_.blended_vertices.resize(raw.vertices.size());
+        capture_current();
+        subtick_.prev_vertices = subtick_.curr_vertices;
+        subtick_.prev_nodes = subtick_.curr_nodes;
         subtick_.initialized = true;
     }
     else if (tick != subtick_.last_tick)
@@ -943,9 +965,10 @@ RenderFrame WallpaperInstance::interpolate_character_frame(
         const float dx = controller_.mirror() ? -(cur_origin.x - subtick_.last_origin.x)
                                               : (cur_origin.x - subtick_.last_origin.x);
         const float dy = cur_origin.y - subtick_.last_origin.y;
-        if (tick == subtick_.last_tick + 1)
+        if (tick > subtick_.last_tick && tick <= subtick_.last_tick + 3U)
         {
             std::swap(subtick_.prev_vertices, subtick_.curr_vertices);
+            std::swap(subtick_.prev_nodes, subtick_.curr_nodes);
             // 交互拖拽角色跨越 60Hz 作者帧边界时，同步平移上一作者帧基准坐标，消除 60Hz 锯齿回弹并保留发丝/衣摆亚帧插值。
             if (origin_moved)
             {
@@ -955,12 +978,13 @@ RenderFrame WallpaperInstance::interpolate_character_frame(
                     v.y += dy;
                 }
             }
-            subtick_.curr_vertices.assign(raw.vertices.begin(), raw.vertices.end());
+            capture_current();
         }
         else
         {
-            subtick_.prev_vertices.assign(raw.vertices.begin(), raw.vertices.end());
-            subtick_.curr_vertices = subtick_.prev_vertices;
+            capture_current();
+            subtick_.prev_vertices = subtick_.curr_vertices;
+            subtick_.prev_nodes = subtick_.curr_nodes;
         }
         subtick_.last_tick = tick;
         subtick_.last_source_revision = raw.revision;
@@ -968,7 +992,7 @@ RenderFrame WallpaperInstance::interpolate_character_frame(
     }
     else if (cur_origin.x != subtick_.last_origin.x || cur_origin.y != subtick_.last_origin.y)
     {
-        // 非 60Hz tick 期间的交互拖拽平移：直接同步平移前后两帧缓存顶点，实现零延迟跟手且不打断亚帧物理插值。
+        // 非 60Hz tick 期间的交互拖拽平移：同步平移上一帧缓存并更新当前帧精确坐标，消除累积浮点误差且不打断亚帧插值。
         const float dx = controller_.mirror() ? -(cur_origin.x - subtick_.last_origin.x)
                                               : (cur_origin.x - subtick_.last_origin.x);
         const float dy = cur_origin.y - subtick_.last_origin.y;
@@ -977,43 +1001,139 @@ RenderFrame WallpaperInstance::interpolate_character_frame(
             v.x += dx;
             v.y += dy;
         }
-        for (auto& v : subtick_.curr_vertices)
-        {
-            v.x += dx;
-            v.y += dy;
-        }
+        capture_current();
         subtick_.last_origin = cur_origin;
         subtick_.last_source_revision = raw.revision;
     }
     else if (raw.revision != subtick_.last_source_revision)
     {
         // 点击触发动作或重置状态引起的同 tick 姿态突变：立即对齐至最新顶点。
-        subtick_.prev_vertices.assign(raw.vertices.begin(), raw.vertices.end());
-        subtick_.curr_vertices = subtick_.prev_vertices;
+        capture_current();
+        subtick_.prev_vertices = subtick_.curr_vertices;
+        subtick_.prev_nodes = subtick_.curr_nodes;
         subtick_.last_source_revision = raw.revision;
     }
 
+    subtick_.blended_vertices.assign(subtick_.curr_vertices.begin(), subtick_.curr_vertices.end());
     const float alpha = inst->playback().subtick_alpha();
     const float inv = 1.0f - alpha;
-    const std::size_t n = subtick_.curr_vertices.size();
-    for (std::size_t i = 0; i < n; ++i)
+    for (const auto& p : prims)
     {
-        const auto& a = subtick_.prev_vertices[i];
-        const auto& b = subtick_.curr_vertices[i];
-        if (a.u == b.u && a.v == b.v)
+        if (p.vertex_count == 0 || p.node.value >= subtick_.prev_nodes.size())
+            continue;
+        const auto prev_sl = subtick_.prev_nodes[p.node.value];
+        if (prev_sl.count == 0 ||
+            static_cast<std::size_t>(prev_sl.offset) + prev_sl.count >
+                subtick_.prev_vertices.size() ||
+            static_cast<std::size_t>(p.first_vertex) + p.vertex_count >
+                subtick_.curr_vertices.size())
         {
-            subtick_.blended_vertices[i] = {
-                a.x * inv + b.x * alpha,
-                a.y * inv + b.y * alpha,
-                b.u,
-                b.v,
-                {a.color[0] * inv + b.color[0] * alpha, a.color[1] * inv + b.color[1] * alpha,
-                 a.color[2] * inv + b.color[2] * alpha, a.color[3] * inv + b.color[3] * alpha}};
+            continue;
         }
-        else
+        if (prev_sl.count == p.vertex_count)
         {
-            // 离散表情贴图切换（UV 跳变）直接吸附至当前帧，避免跨空白表情区间产生重影。
-            subtick_.blended_vertices[i] = b;
+            for (std::uint32_t k = 0; k < p.vertex_count; ++k)
+            {
+                const auto& a = subtick_.prev_vertices[prev_sl.offset + k];
+                const auto& b = subtick_.curr_vertices[p.first_vertex + k];
+                if (std::abs(a.u - b.u) <= 1e-6f && std::abs(a.v - b.v) <= 1e-6f)
+                {
+                    subtick_.blended_vertices[p.first_vertex + k] = {
+                        a.x * inv + b.x * alpha,
+                        a.y * inv + b.y * alpha,
+                        b.u,
+                        b.v,
+                        {a.color[0] * inv + b.color[0] * alpha,
+                         a.color[1] * inv + b.color[1] * alpha,
+                         a.color[2] * inv + b.color[2] * alpha,
+                         a.color[3] * inv + b.color[3] * alpha}};
+                }
+            }
+        }
+        else if (prev_sl.count == 4U && p.vertex_count > 4U)
+        {
+            // 图层从刚体 2x2 关键帧（mesh=false, 4 顶点）进入曲面变形段（(nx+1)*(ny+1) 顶点）：
+            // 双线性重建上一作者帧同 UV 位置，消除跨 0 度中心关键帧时的单层瞬移抽搐。
+            const auto& p0 = subtick_.prev_vertices[prev_sl.offset + 0U];
+            const auto& p1 = subtick_.prev_vertices[prev_sl.offset + 1U];
+            const auto& p2 = subtick_.prev_vertices[prev_sl.offset + 2U];
+            const auto& p3 = subtick_.prev_vertices[prev_sl.offset + 3U];
+            const auto& c_first = subtick_.curr_vertices[p.first_vertex];
+            const auto& c_last = subtick_.curr_vertices[p.first_vertex + p.vertex_count - 1U];
+            const float du = p3.u - p0.u;
+            const float dv = p3.v - p0.v;
+            if (std::abs(p0.u - c_first.u) <= 1e-6f && std::abs(p0.v - c_first.v) <= 1e-6f &&
+                std::abs(p3.u - c_last.u) <= 1e-6f && std::abs(p3.v - c_last.v) <= 1e-6f &&
+                std::abs(du) > 1e-7f && std::abs(dv) > 1e-7f)
+            {
+                for (std::uint32_t k = 0; k < p.vertex_count; ++k)
+                {
+                    const auto& b = subtick_.curr_vertices[p.first_vertex + k];
+                    const float su = std::clamp((b.u - p0.u) / du, 0.0f, 1.0f);
+                    const float sv = std::clamp((b.v - p0.v) / dv, 0.0f, 1.0f);
+                    const float w00 = (1.0f - su) * (1.0f - sv);
+                    const float w10 = su * (1.0f - sv);
+                    const float w01 = (1.0f - su) * sv;
+                    const float w11 = su * sv;
+                    const float ax = w00 * p0.x + w10 * p1.x + w01 * p2.x + w11 * p3.x;
+                    const float ay = w00 * p0.y + w10 * p1.y + w01 * p2.y + w11 * p3.y;
+                    subtick_.blended_vertices[p.first_vertex + k] = {
+                        ax * inv + b.x * alpha,
+                        ay * inv + b.y * alpha,
+                        b.u,
+                        b.v,
+                        {(w00 * p0.color[0] + w10 * p1.color[0] + w01 * p2.color[0] +
+                          w11 * p3.color[0]) *
+                                 inv +
+                             b.color[0] * alpha,
+                         (w00 * p0.color[1] + w10 * p1.color[1] + w01 * p2.color[1] +
+                          w11 * p3.color[1]) *
+                                 inv +
+                             b.color[1] * alpha,
+                         (w00 * p0.color[2] + w10 * p1.color[2] + w01 * p2.color[2] +
+                          w11 * p3.color[2]) *
+                                 inv +
+                             b.color[2] * alpha,
+                         (w00 * p0.color[3] + w10 * p1.color[3] + w01 * p2.color[3] +
+                          w11 * p3.color[3]) *
+                                 inv +
+                             b.color[3] * alpha}};
+                }
+            }
+        }
+        else if (p.vertex_count == 4U && prev_sl.count > 4U)
+        {
+            // 图层从曲面变形段（(nx+1)*(ny+1) 顶点）收敛回刚体 2x2 关键帧（4 顶点）：精确匹配四角同 UV 顶点平滑过渡。
+            const auto& p_first = subtick_.prev_vertices[prev_sl.offset];
+            const auto& p_last = subtick_.prev_vertices[prev_sl.offset + prev_sl.count - 1U];
+            const auto& c_first = subtick_.curr_vertices[p.first_vertex];
+            const auto& c_last = subtick_.curr_vertices[p.first_vertex + 3U];
+            if (std::abs(p_first.u - c_first.u) <= 1e-6f &&
+                std::abs(p_first.v - c_first.v) <= 1e-6f &&
+                std::abs(p_last.u - c_last.u) <= 1e-6f && std::abs(p_last.v - c_last.v) <= 1e-6f)
+            {
+                for (std::uint32_t k = 0; k < 4U; ++k)
+                {
+                    const auto& b = subtick_.curr_vertices[p.first_vertex + k];
+                    for (std::uint32_t j = 0; j < prev_sl.count; ++j)
+                    {
+                        const auto& a = subtick_.prev_vertices[prev_sl.offset + j];
+                        if (std::abs(a.u - b.u) <= 1e-6f && std::abs(a.v - b.v) <= 1e-6f)
+                        {
+                            subtick_.blended_vertices[p.first_vertex + k] = {
+                                a.x * inv + b.x * alpha,
+                                a.y * inv + b.y * alpha,
+                                b.u,
+                                b.v,
+                                {a.color[0] * inv + b.color[0] * alpha,
+                                 a.color[1] * inv + b.color[1] * alpha,
+                                 a.color[2] * inv + b.color[2] * alpha,
+                                 a.color[3] * inv + b.color[3] * alpha}};
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1695,6 +1815,7 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
             layered_vk_.char_surf = {};
             layered_vk_.prev_screen_char_bounds = {};
             layered_vk_.was_drag_arena = false;
+            layered_vk_.had_recent_char_motion = false;
             layered_vk_.has_char_vis_pos = false;
             layered_vk_.has_last_char_origin = false;
         }
@@ -1703,10 +1824,18 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
     {
         const auto now_tp = std::chrono::steady_clock::now();
         if (!in_crossfade && controller_.is_dragging())
+        {
             layered_vk_.drag_arena_until = now_tp + std::chrono::milliseconds(350);
-        const bool drag_arena_active =
-            !in_crossfade && (layered_vk_.drag_arena_until.time_since_epoch().count() != 0 &&
-                              now_tp < layered_vk_.drag_arena_until);
+            layered_vk_.drag_arena_max_until = now_tp + std::chrono::milliseconds(2500);
+        }
+        const bool in_min_drag_hold =
+            (layered_vk_.drag_arena_until.time_since_epoch().count() != 0 &&
+             now_tp < layered_vk_.drag_arena_until);
+        const bool in_settle_drag_hold =
+            layered_vk_.was_drag_arena && layered_vk_.had_recent_char_motion &&
+            (layered_vk_.drag_arena_max_until.time_since_epoch().count() != 0 &&
+             now_tp < layered_vk_.drag_arena_max_until);
+        const bool drag_arena_active = !in_crossfade && (in_min_drag_hold || in_settle_drag_hold);
 
         const render_vk::ScreenRect prev_surf = layered_vk_.char_surf;
         const bool prev_drag_mode = layered_vk_.was_drag_arena;
@@ -1717,15 +1846,16 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
             // 拖拽档固定全视口原点 (0, 0) 的透明 PREMULTIPLIED 交换链：
             // 1. 无论半身模型几何体超出视口多少像素、无论朝任意方向拖拽或缩放，绝不发生边缘裁切；
             // 2. 交换链创建后终生固定于 (0, 0) 且尺寸恒定，杜绝 mid-drag 重建与 DXGI/DComp 跨通道抽搐；
-            // 3. 仍严格保持增量局部清空、最小脏槽 Vulkan Blit 与 Present1 角色包围盒脏矩形提交。
+            // 3. 松手后等待物理弹簧余震静止再静默切回稳态档，消除摆动期切档卡顿。
             layered_vk_.char_surf = {0, 0, w, h};
             layered_vk_.was_drag_arena = true;
             layered_vk_.shrink_hold_frames = 0;
         }
         else
         {
+            // 稳态档预留 96px（对齐后 96~160px）四周安全边距：覆盖常规转头视线跟随与点击互动范围，避免频繁重建交换链。
             constexpr int kBucket = 64;
-            constexpr int kPad = 32;
+            constexpr int kPad = 96;
             render_vk::ScreenRect cand{
                 std::max(0, align_down_step(char_bounds.left - kPad, kBucket)),
                 std::max(0, align_down_step(char_bounds.top - kPad, kBucket)),
@@ -1753,10 +1883,11 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
                 const int cur_h = layered_vk_.char_surf.bottom - layered_vk_.char_surf.top;
                 const int cand_w = cand.right - cand.left;
                 const int cand_h = cand.bottom - cand.top;
-                if ((cur_w - cand_w >= 192 || cur_h - cand_h >= 192) &&
+                if (!layered_vk_.had_recent_char_motion &&
+                    (cur_w - cand_w >= 256 || cur_h - cand_h >= 256) &&
                     (cand_w != cur_w || cand_h != cur_h))
                 {
-                    if (++layered_vk_.shrink_hold_frames >= 180)
+                    if (++layered_vk_.shrink_hold_frames >= 540)
                     {
                         layered_vk_.char_surf = cand;
                         layered_vk_.shrink_hold_frames = 0;
@@ -2142,6 +2273,8 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
         }
 
         out_plan->char_dirty = char_dirty ? 1 : 0;
+        layered_vk_.had_recent_char_motion =
+            char_dirty && !surf_changed && !bg_forced_char_refresh && !force_refresh;
         if (char_dirty)
             vk_renderer_->prepare(current_frame);
     }

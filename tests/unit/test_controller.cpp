@@ -1023,6 +1023,18 @@ TEST_CASE("Catalog enforces assets_version 0.9.0 and migrates legacy panel names
         REQUIRE(full_bg->display_name == "八景岛水族馆广场");
     }
 
+    // 4. 小版本补丁号（0.9.01）同样兼容加载
+    {
+        std::ofstream f(root / "names.json");
+        f << R"({"version":2,"assets_version":"0.9.01","categories":{"nekopara":{"title":"nekopara"}}})";
+    }
+    {
+        WallpaperController ctrl;
+        REQUIRE(ctrl.scan_assets(root));
+        REQUIRE(ctrl.catalog().version_error.empty());
+        REQUIRE(ctrl.catalog().assets_version == "0.9.01");
+    }
+
     fs::remove_all(root);
 }
 

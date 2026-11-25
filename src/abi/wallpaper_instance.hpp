@@ -221,10 +221,15 @@ class WallpaperInstance
     mutable float hit_max_y_{0.0f};
     struct SubtickInterpolator
     {
+        struct NodeSlice
+        {
+            std::uint32_t offset{0};
+            std::uint32_t count{0};
+        };
+
         const application::SessionInstance* session{nullptr};
         std::uint64_t last_tick{0};
         std::uint64_t last_source_revision{0};
-        std::uint64_t last_index_revision{0};
         std::uint64_t synthetic_revision{1};
         Vec2 last_origin{};
         float last_scale{1.0f};
@@ -232,6 +237,8 @@ class WallpaperInstance
         std::vector<RenderVertex> prev_vertices;
         std::vector<RenderVertex> curr_vertices;
         std::vector<RenderVertex> blended_vertices;
+        std::vector<NodeSlice> prev_nodes;
+        std::vector<NodeSlice> curr_nodes;
         bool initialized{false};
 
         void reset() noexcept
@@ -240,9 +247,10 @@ class WallpaperInstance
             initialized = false;
             last_tick = 0;
             last_source_revision = 0;
-            last_index_revision = 0;
             last_origin = {};
             last_scale = 1.0f;
+            prev_nodes.clear();
+            curr_nodes.clear();
         }
     } subtick_;
     bool deferred_config_save_{false};
@@ -280,6 +288,8 @@ class WallpaperInstance
         int last_char_vis_y{0};
         bool has_char_vis_pos{false};
         std::chrono::steady_clock::time_point drag_arena_until{};
+        std::chrono::steady_clock::time_point drag_arena_max_until{};
+        bool had_recent_char_motion{false};
         int shrink_hold_frames{0};
         bool last_char_visible{false};
         bool last_char_valid{false};
@@ -318,6 +328,8 @@ class WallpaperInstance
             last_char_vis_x = last_char_vis_y = 0;
             has_char_vis_pos = false;
             drag_arena_until = {};
+            drag_arena_max_until = {};
+            had_recent_char_motion = false;
             shrink_hold_frames = 0;
             last_char_visible = false;
             last_char_valid = false;

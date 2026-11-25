@@ -1243,7 +1243,9 @@ GeometryStatus GeometryInstance::evaluate(GeometryEvaluation scope) noexcept
                                            state.opacity,
                                            state.depth,
                                            division,
-                                           {}});
+                                           {},
+                                           0U,
+                                           0U});
     }
     if (scope == GeometryEvaluation::Locators)
     {
@@ -1642,6 +1644,7 @@ GeometryStatus GeometryInstance::build_frame() noexcept
             instance.frame_grids[p_idx].rect = p.rect;
             instance.frame_grids[p_idx].texture = p.texture;
         }
+        const std::uint32_t prim_first_vertex = base;
         base += v_count;
         const auto mask = instance.scene.nodes[p.node.value].mask;
         if (mask.valid() && p.opacity > 0 && index_count > 0)
@@ -1656,6 +1659,8 @@ GeometryStatus GeometryInstance::build_frame() noexcept
                                       : ColorProtection::None,
                                   mask};
         p.draw = command;
+        p.first_vertex = prim_first_vertex;
+        p.vertex_count = v_count;
         instance.node_commands[p.node.value] = command;
         if (p.opacity > 0 && index_count > 0)
             instance.commands.push_back(command);

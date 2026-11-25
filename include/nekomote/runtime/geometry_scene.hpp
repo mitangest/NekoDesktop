@@ -38,6 +38,7 @@ struct GeometryPrimitive
     // Valid after successful build_frame until the next evaluation. Includes
     // opacity-zero mask sources omitted from frame.commands.
     DrawCommand draw;
+    std::uint32_t first_vertex{0}, vertex_count{0};
 };
 struct GeometryLocator
 {

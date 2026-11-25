@@ -33,10 +33,10 @@ namespace
 
 constexpr std::uint64_t kGpuWaitNs = 5'000'000'000ULL;
 constexpr std::size_t kBgSlotCount = 2;
-constexpr std::size_t kCharSlotCount = 2;
+constexpr std::size_t kCharSlotCount = 3;
 constexpr std::size_t kUiSlotCount = 2;
 constexpr std::size_t kUiLayerCount = NEKOMOTE_VK_UI_LAYER_COUNT;
-constexpr std::size_t kCharSwapBufferCount = 2;
+constexpr std::size_t kCharSwapBufferCount = 3;
 constexpr std::size_t kDirtyHistoryCount = kCharSwapBufferCount - 1;
 
 int align_up_32(int v) noexcept
@@ -428,6 +428,7 @@ struct DCompVkPresenter::Impl
     IDXGISwapChain1* char_swapchain = nullptr;
     IDXGISwapChain1* retired_char_swapchain = nullptr;
     HANDLE char_latency_waitable = nullptr;
+    bool has_char_latency_token = false;
     int char_swap_w = 0;
     int char_swap_h = 0;
     int char_swap_left = 0;
@@ -610,13 +611,40 @@ struct DCompVkPresenter::Impl
             PresentJob job{};
             {
                 std::unique_lock<std::mutex> lock(present_mutex_);
-                present_cv_.wait(lock, [this] { return present_stopping || queued_job_.valid; });
+                for (;;)
+                {
+                    present_cv_.wait(lock, [this] { return present_stopping || queued_job_.valid; });
+                    if (present_stopping)
+                        break;
+                    const bool want_char_present =
+                        !queued_job_.is_legacy && queued_job_.has_char &&
+                        queued_job_.char_visible && queued_job_.char_slot_idx >= 0 &&
+                        char_swapchain != nullptr;
+                    if (!want_char_present || !char_latency_waitable || has_char_latency_token)
+                        break;
+                    // 在出队前等待 DWM 消费上一帧翻转缓冲（置 present_busy 防止销毁竞态）：
+                    // 等待期间释放互斥锁，使主线程突发的多帧自动在 queued_job_ 中合并完整脏矩形并集，根除覆盖丢帧导致的瓦片撕裂。
+                    HANDLE wait_obj = char_latency_waitable;
+                    present_busy = true;
+                    lock.unlock();
+                    const DWORD wr = ::WaitForSingleObject(wait_obj, 33U);
+                    lock.lock();
+                    present_busy = false;
+                    if (wr == WAIT_OBJECT_0 && char_latency_waitable == wait_obj)
+                        has_char_latency_token = true;
+                    break;
+                }
                 if (present_stopping)
                 {
                     present_busy = false;
                     present_dequeued_cv_.notify_all();
                     present_idle_cv_.notify_all();
                     break;
+                }
+                if (!queued_job_.valid)
+                {
+                    present_idle_cv_.notify_all();
+                    continue;
                 }
                 job = queued_job_;
                 queued_job_ = PresentJob{};
@@ -811,7 +839,11 @@ struct DCompVkPresenter::Impl
                                     present_union = fallback;
                                 }
 
-                                const bool warmup = (char_warmup_frames < kCharSwapBufferCount);
+                                const UINT sync_interval =
+                                    (!char_latency_waitable || has_char_latency_token) ? 1U : 0U;
+                                const bool warmup =
+                                    (char_warmup_frames < kCharSwapBufferCount) ||
+                                    (sync_interval == 0U);
                                 RECT cur_copy = rect_nonempty(job.char_copy_union)
                                                     ? job.char_copy_union
                                                     : present_union;
@@ -839,7 +871,8 @@ struct DCompVkPresenter::Impl
 
                                 if (copy_rc.left == 0 && copy_rc.top == 0 &&
                                     copy_rc.right == full_rc.right &&
-                                    copy_rc.bottom == full_rc.bottom)
+                                    copy_rc.bottom == full_rc.bottom &&
+                                    cs.width == char_swap_w && cs.height == char_swap_h)
                                 {
                                     d3d_ctx->CopyResource(backbuf, cs.d3d_tex);
                                 }
@@ -858,7 +891,8 @@ struct DCompVkPresenter::Impl
                                 backbuf->Release();
                                 touched_d3d_shared = true;
 
-                                char_recent_dirty[char_recent_head] = cur_copy;
+                                char_recent_dirty[char_recent_head] =
+                                    warmup ? full_rc : cur_copy;
                                 char_recent_head = (char_recent_head + 1U) % kDirtyHistoryCount;
                                 if (char_warmup_frames < kCharSwapBufferCount)
                                     ++char_warmup_frames;
@@ -869,20 +903,20 @@ struct DCompVkPresenter::Impl
                                      present_rects[0].top == 0 &&
                                      present_rects[0].right == full_rc.right &&
                                      present_rects[0].bottom == full_rc.bottom);
-                                if (char_latency_waitable)
-                                    (void)::WaitForSingleObject(char_latency_waitable, 4U);
                                 HRESULT phr = S_OK;
                                 if (full_present)
                                 {
-                                    phr = char_swapchain->Present(0, 0);
+                                    phr = char_swapchain->Present(sync_interval, 0);
                                 }
                                 else
                                 {
                                     DXGI_PRESENT_PARAMETERS pp{};
                                     pp.DirtyRectsCount = static_cast<UINT>(present_count);
                                     pp.pDirtyRects = present_rects.data();
-                                    phr = char_swapchain->Present1(0, 0, &pp);
+                                    phr = char_swapchain->Present1(sync_interval, 0, &pp);
                                 }
+                                if (char_latency_waitable && has_char_latency_token)
+                                    has_char_latency_token = false;
 
                                 if (is_device_lost_hr(phr))
                                 {
@@ -897,7 +931,7 @@ struct DCompVkPresenter::Impl
                                 }
                                 else if (!char_visual_attached)
                                 {
-                                    // 先完成新交换链首帧 Present(0,0)，再在同一 DComp 事务中原子提交精确整数偏移与新交换链绑定，零闪烁无缝切换。
+                                    // 先完成新交换链首帧 Present(1,0)，再在同一 DComp 事务中原子提交精确整数偏移与新交换链绑定，零闪烁无缝切换。
                                     const int ox =
                                         job.has_char_offset ? job.char_visual_x : char_swap_left;
                                     const int oy =
@@ -907,6 +941,11 @@ struct DCompVkPresenter::Impl
                                     (void)char_visual->SetContent(char_swapchain);
                                     char_visual_attached = true;
                                     need_dcomp_commit = true;
+                                }
+                                else if (retired_char_swapchain && char_warmup_frames >= 2U)
+                                {
+                                    // 待新交换链已在 DWM 完成至少一整拍 VBlank 显示后再释放退役交换链，杜绝 Commit 异步生效前的闪烁。
+                                    safe_release(retired_char_swapchain);
                                 }
                             }
                         }
@@ -1023,7 +1062,7 @@ struct DCompVkPresenter::Impl
                     const HRESULT chr = dcomp_device->Commit();
                     if (is_device_lost_hr(chr))
                         frame_rc = -1;
-                    if (!char_visual || char_visual_attached || (job.has_char && !job.char_visible))
+                    if (!char_visual || (job.has_char && !job.char_visible))
                         safe_release(retired_char_swapchain);
                 }
             }
@@ -1034,6 +1073,7 @@ struct DCompVkPresenter::Impl
                 d3d_done = ++d3d_timeline_value;
                 if (FAILED(d3d_ctx4->Signal(d3d_to_vk_fence, d3d_done)) && frame_rc == 0)
                     frame_rc = -1;
+                d3d_ctx->Flush();
             }
 
             if (frame_rc != 0)
@@ -1106,17 +1146,8 @@ struct DCompVkPresenter::Impl
         s = SharedSlot{};
     }
 
-    bool ensure_single_slot(SharedSlot& slot, int w, int h) noexcept
+    bool allocate_slot_resources_idle(SharedSlot& slot, int w, int h) noexcept
     {
-        if (w <= 0 || h <= 0 || !d3d_device || !device)
-            return false;
-        if (slot.width == w && slot.height == h && slot.vk_image != VK_NULL_HANDLE &&
-            slot.d3d_tex != nullptr)
-            return true;
-
-        drain_present_worker();
-        (void)vkDeviceWaitIdle(device);
-        wait_d3d_idle();
         destroy_single_slot(slot);
 
         D3D11_TEXTURE2D_DESC td{};
@@ -1216,20 +1247,43 @@ struct DCompVkPresenter::Impl
         return true;
     }
 
-    void destroy_char_swap_resources(bool keep_retired_visual) noexcept
+    bool ensure_single_slot(SharedSlot& slot, int w, int h) noexcept
+    {
+        if (w <= 0 || h <= 0 || !d3d_device || !device)
+            return false;
+        if (slot.width == w && slot.height == h && slot.vk_image != VK_NULL_HANDLE &&
+            slot.d3d_tex != nullptr)
+            return true;
+
+        drain_present_worker();
+        (void)vkDeviceWaitIdle(device);
+        wait_d3d_idle();
+        return allocate_slot_resources_idle(slot, w, h);
+    }
+
+    void destroy_char_swap_resources(bool keep_retired_visual, bool destroy_slots = true) noexcept
     {
         drain_present_worker();
-        if (device)
-            (void)vkDeviceWaitIdle(device);
-        wait_d3d_idle();
-        for (auto& s : char_slots)
-            destroy_single_slot(s);
+        if (destroy_slots)
+        {
+            if (device)
+                (void)vkDeviceWaitIdle(device);
+            wait_d3d_idle();
+            for (auto& s : char_slots)
+                destroy_single_slot(s);
+        }
         if (char_latency_waitable)
         {
             ::CloseHandle(char_latency_waitable);
             char_latency_waitable = nullptr;
         }
-        safe_release(retired_char_swapchain);
+        has_char_latency_token = false;
+        if (retired_char_swapchain)
+        {
+            if (dcomp_device)
+                (void)dcomp_device->WaitForCommitCompletion();
+            safe_release(retired_char_swapchain);
+        }
         if (keep_retired_visual && char_visual_attached && char_swapchain)
         {
             retired_char_swapchain = char_swapchain;
@@ -1299,6 +1353,12 @@ struct DCompVkPresenter::Impl
         legacy_visual_attached = false;
 
         safe_release(bg_surface);
+        if (char_latency_waitable)
+        {
+            ::CloseHandle(char_latency_waitable);
+            char_latency_waitable = nullptr;
+        }
+        has_char_latency_token = false;
         safe_release(retired_char_swapchain);
         safe_release(char_swapchain);
         safe_release(legacy_swapchain);
@@ -1571,7 +1631,8 @@ struct DCompVkPresenter::Impl
         if (cw <= 0 || ch <= 0 || !d3d_device || !dxgi_factory || !dcomp_device || !char_visual)
             return false;
 
-        destroy_char_swap_resources(/*keep_retired_visual=*/true);
+        // 切档或扩增交换链时常驻保留全视口容量的跨 API 共享槽，消除开始/结束拖拽瞬间销毁重导入 NT 句柄造成的 30ms 主线程卡顿。
+        destroy_char_swap_resources(/*keep_retired_visual=*/true, /*destroy_slots=*/false);
 
         DXGI_SWAP_CHAIN_DESC1 scd{};
         scd.Width = static_cast<UINT>(cw);
@@ -1610,17 +1671,43 @@ struct DCompVkPresenter::Impl
         {
             std::fprintf(stderr, "[dcomp_vk] CreateSwapChainForComposition(char) failed: 0x%08lx\n",
                          static_cast<unsigned long>(hr));
-            destroy_char_swap_resources(false);
+            destroy_char_swap_resources(false, true);
             return false;
         }
 
+        const int slot_w = std::max(cw, output_w);
+        const int slot_h = std::max(ch, output_h);
+        bool any_slot_missing = false;
+        for (const auto& slot : char_slots)
+        {
+            if (slot.width < slot_w || slot.height < slot_h || slot.vk_image == VK_NULL_HANDLE ||
+                slot.d3d_tex == nullptr)
+            {
+                any_slot_missing = true;
+                break;
+            }
+        }
+        if (any_slot_missing)
+        {
+            (void)vkDeviceWaitIdle(device);
+            wait_d3d_idle();
+            for (auto& slot : char_slots)
+            {
+                if (slot.width < slot_w || slot.height < slot_h ||
+                    slot.vk_image == VK_NULL_HANDLE || slot.d3d_tex == nullptr)
+                {
+                    if (!allocate_slot_resources_idle(slot, slot_w, slot_h))
+                    {
+                        destroy_char_swap_resources(false, true);
+                        return false;
+                    }
+                }
+            }
+        }
         for (auto& slot : char_slots)
         {
-            if (!ensure_single_slot(slot, cw, ch))
-            {
-                destroy_char_swap_resources(false);
-                return false;
-            }
+            slot.stale_rect = {0, 0, static_cast<LONG>(cw), static_cast<LONG>(ch)};
+            slot.busy_in_present = false;
         }
 
         char_swap_w = cw;
@@ -1790,7 +1877,8 @@ struct DCompVkPresenter::Impl
                 wait_sem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
                 wait_sem.semaphore = d3d_to_vk_sem;
                 wait_sem.value = wait_d3d_val;
-                wait_sem.stageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+                wait_sem.stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+                                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
                 si.waitSemaphoreInfoCount = 1;
                 si.pWaitSemaphoreInfos = &wait_sem;
             }
@@ -2556,7 +2644,6 @@ void DCompVkPresenter::record_char_blit(nekomote_vk_rect char_surface_rect,
     RECT cur_mod = clamp_win_rect(char_dirty_rect, cw, ch);
     if (!rect_nonempty(cur_mod))
         cur_mod = full_rc;
-    p.frame_char_modified_rc = cur_mod;
 
     for (auto& s : p.char_slots)
         s.stale_rect = union_win_rect(s.stale_rect, cur_mod);
@@ -2568,6 +2655,7 @@ void DCompVkPresenter::record_char_blit(nekomote_vk_rect char_surface_rect,
     blit_rc.bottom = std::clamp<LONG>(blit_rc.bottom, 0, full_rc.bottom);
     if (!rect_nonempty(blit_rc))
         blit_rc = cur_mod;
+    p.frame_char_modified_rc = blit_rc;
     slot.stale_rect = {0, 0, 0, 0};
 
     const int sx0 = surf_l + static_cast<int>(blit_rc.left);

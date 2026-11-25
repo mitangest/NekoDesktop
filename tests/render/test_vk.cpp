@@ -1863,4 +1863,216 @@ TEST_CASE("Vulkan hardware BC7 texture upload matches reference BC7 unpack bit-f
     REQUIRE(max_diff <= 1);
     REQUIRE(f.host.validation_errors == 0);
 }
+
+TEST_CASE("Per-node subtick interpolation stays smooth across BC7 alpha-grid sprite switches",
+          "[gpu][vulkan][subtick][bc7]")
+{
+    using namespace std::filesystem;
+    const path tmp =
+        temp_directory_path() /
+        ("nekomote-vk-subtick-bc7-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct DirCleanup
+    {
+        path dir;
+        ~DirCleanup()
+        {
+            std::error_code ec;
+            remove_all(dir, ec);
+        }
+    } cleanup{tmp};
+    create_directories(tmp);
+
+    const path fixtures = path(__FILE__).parent_path().parent_path() / "fixtures";
+    REQUIRE(exists(fixtures / "minimal.json"));
+    auto imported = asset_io::import_emote(
+        {fixtures / "minimal.json", fixtures / "minimal.resx.json", fixtures, {}});
+    REQUIRE(imported.ok);
+    auto& native = imported.asset;
+    for (auto& part : native.parts)
+        for (auto& layer : part.layers)
+            layer.inherit_mask = 0x20007fc;
+    native.base_group = "body_parts";
+    native.base_motion = "torso";
+    native.variables.push_back({"blink", {}});
+
+    // 节点 1（base）：随 move_UD 从 -30 到 +30 纵向平移 Y 坐标 +80（-20 -> +60），不受水平镜像影响；
+    // 节点 2（blink_layer）：位于上方 y=-60，随 blink 在第 1 tick 从精灵 "0000" 切换至右下角全透明的 "0001"
+    // （触发 BC7 Alpha 占用网格剔除子网格并递增 index_revision）。
+    auto& body_layer = native.parts[0].layers[0];
+    REQUIRE(body_layer.frame_list.size() == 2U);
+    body_layer.frame_list[0].time = 0.0f;
+    body_layer.frame_list[0].type = 3;
+    body_layer.frame_list[0].content.data.coord = {model::FieldState::Value, {0.0f, -20.0f, 0.0f}};
+    body_layer.frame_list[0].content.data.opa = {model::FieldState::Value, 255.0f};
+    body_layer.frame_list[1].time = 60.0f;
+    body_layer.frame_list[1].type = 2;
+    body_layer.frame_list[1].content.data.coord = {model::FieldState::Value, {0.0f, 60.0f, 0.0f}};
+    body_layer.frame_list[1].content.data.opa = {model::FieldState::Value, 255.0f};
+
+    model::Layer eye_layer = body_layer;
+    eye_layer.label = "blink_layer";
+    eye_layer.type = 0;
+    eye_layer.inherit_mask = 0x20007fc;
+    eye_layer.parameterize = {model::FieldState::Value, 0};
+    eye_layer.parameter = {{"blink", 0.0f, 1.0f, 10, 1, true}};
+    {
+        model::LayerFrame e0;
+        e0.time = 0.0f;
+        e0.type = 2;
+        e0.content.state = model::FieldState::Value;
+        e0.content.data.src = {model::FieldState::Value, "tex"};
+        e0.content.data.icon = {model::FieldState::Value, "0000"};
+        e0.content.data.coord = {model::FieldState::Value, {0.0f, -60.0f, 1.0f}};
+        e0.content.data.opa = {model::FieldState::Value, 255.0f};
+        model::LayerFrame e1 = e0;
+        e1.time = 5.0f;
+        e1.content.data.icon = {model::FieldState::Value, "0001"};
+        eye_layer.frame_list = {e0, e1};
+    }
+    native.parts[0].layers.push_back(eye_layer);
+    ++native.total_layers;
+    native.total_frames += 2;
+
+    model::Timeline idle;
+    idle.label = "idle";
+    idle.loop_begin = 0;
+    idle.loop_end = 30;
+    idle.tracks.push_back(
+        {"move_UD",
+         {{0, 2, {model::FieldState::Value, 0.f}, {model::FieldState::Value, 0.f}},
+          {1, 2, {model::FieldState::Value, 30.f}, {model::FieldState::Value, 0.f}},
+          {30, 0, {}, {}}}});
+    idle.tracks.push_back(
+        {"blink",
+         {{0, 2, {model::FieldState::Value, 0.f}, {model::FieldState::Value, 0.f}},
+          {1, 2, {model::FieldState::Value, 1.f}, {model::FieldState::Value, 0.f}},
+          {30, 0, {}, {}}}});
+    native.timelines.push_back(idle);
+
+    REQUIRE(asset_io::write_bundle(imported, fixtures, tmp / "model").empty());
+    for (const auto& entry : directory_iterator(tmp / "model" / "textures"))
+    {
+        if (entry.path().extension() == ".png")
+        {
+            auto loaded_png = asset_io::load_png(entry.path());
+            REQUIRE(loaded_png.ok);
+            for (int y = 0; y < std::min(64, loaded_png.image.height); ++y)
+            {
+                for (int x = 0; x < std::min(96, loaded_png.image.width); ++x)
+                {
+                    const std::size_t idx =
+                        (static_cast<std::size_t>(y) * static_cast<std::size_t>(loaded_png.image.width) +
+                         static_cast<std::size_t>(x)) *
+                        4U;
+                    loaded_png.image.pixels[idx + 0] = 200U;
+                    loaded_png.image.pixels[idx + 1] = 140U;
+                    loaded_png.image.pixels[idx + 2] = 180U;
+                    loaded_png.image.pixels[idx + 3] = (x >= 48 && y >= 32) ? 0U : 255U;
+                }
+            }
+            REQUIRE(asset_io::write_png(entry.path(), loaded_png.image).empty());
+            path bc7_tex = entry.path();
+            bc7_tex.replace_extension(".bc7");
+            const auto err = asset_io::encode_png_to_bc7(entry.path(), bc7_tex, true, 1);
+            INFO(err);
+            REQUIRE(err.empty());
+        }
+    }
+    {
+        std::ofstream out(tmp / "session.nks.json");
+        out << R"({"schema":"nekomote.session","version":1,"session":{"model":"synthetic","idle_timeline":"idle","talk_max":5,"interaction":{"eye":null,"regions":{"bust":null,"eye":null,"face":null,"head":null,"pant":null}},"reactions":[]}})";
+    }
+
+    Fixture f;
+    auto ctx = f.host.context();
+    nekomote_vk_device_context cctx{
+        ctx.instance,       ctx.physical_device,       ctx.device,
+        ctx.graphics_queue, ctx.graphics_queue_family, static_cast<int32_t>(ctx.color_format)};
+    using Owner = std::unique_ptr<nekomote_wallpaper, decltype(&nekomote_wallpaper_destroy)>;
+    Owner wallpaper(nekomote_wallpaper_create_vk(cctx), nekomote_wallpaper_destroy);
+    struct WaitBeforeOwner
+    {
+        player::VkHost& host;
+        ~WaitBeforeOwner()
+        {
+            host.wait_noexcept();
+        }
+    } completion{f.host};
+    REQUIRE(wallpaper);
+    constexpr int kW = 480;
+    constexpr int kH = 360;
+    REQUIRE(nekomote_wallpaper_set_no_save(wallpaper.get(), 1) == NEKOMOTE_OK);
+    // seed == 0 启用实时平滑 SubtickInterpolator
+    REQUIRE(nekomote_wallpaper_set_seed(wallpaper.get(), 0U) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_set_transparent_background(wallpaper.get(), 1) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_set_output_size(wallpaper.get(), kW, kH) == NEKOMOTE_OK);
+    const auto model_str = (tmp / "model/model.nkm").string();
+    const auto session_str = (tmp / "session.nks.json").string();
+    REQUIRE(nekomote_wallpaper_load_model(wallpaper.get(), model_str.c_str(),
+                                          session_str.c_str()) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_fit(wallpaper.get()) == NEKOMOTE_OK);
+    // 适度缩小留出充足底部视口余量，确保向下运动全程不触碰视口底边
+    REQUIRE(nekomote_wallpaper_pointer_enter(wallpaper.get(), 240.0, 180.0) == NEKOMOTE_OK);
+    REQUIRE(nekomote_wallpaper_mouse_scroll(wallpaper.get(), -6.0) == NEKOMOTE_OK);
+
+    const auto render_and_bottommost_y = [&](int force_refresh) -> int
+    {
+        f.host.wait_ready();
+        nekomote_vk_layer_plan plan{};
+        REQUIRE(nekomote_wallpaper_prepare_vk_layers(wallpaper.get(), 0.0f, force_refresh, &plan) ==
+                NEKOMOTE_OK);
+        const auto tgt = f.host.begin_frame(kW, kH, false);
+        const nekomote_vk_target abi_tgt{tgt.commands, tgt.image_view, kW, kH};
+        REQUIRE(nekomote_wallpaper_record_vk_bg(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
+        REQUIRE(nekomote_wallpaper_record_vk_char(wallpaper.get(), abi_tgt) == NEKOMOTE_OK);
+        f.host.present();
+        f.host.wait_ready();
+        const auto img = f.host.capture(kW, kH);
+        int max_y = -1;
+        for (int y = 0; y < img.height; ++y)
+        {
+            for (int x = 0; x < img.width; ++x)
+            {
+                const std::size_t a_idx =
+                    (static_cast<std::size_t>(y) * static_cast<std::size_t>(img.width) +
+                     static_cast<std::size_t>(x)) *
+                        4U +
+                    3U;
+                if (img.pixels[a_idx] > 16U && y > max_y)
+                    max_y = y;
+            }
+        }
+        return max_y;
+    };
+
+    // 初始 tick 0 基准（move_UD == 0 -> base 位于 y=+20；上方 blink_layer 位于 y=-60 不影响最下端边界）
+    REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 0.0) == NEKOMOTE_OK);
+    const int y0 = render_and_bottommost_y(1);
+    REQUIRE(y0 > 0);
+    REQUIRE(y0 < kH - 40);
+
+    // 推进 1.05 个 60Hz tick（第 1 tick 同时触发 blink 精灵切换 "0000"->"0001" 重建 BC7 索引，以及 move_UD 0->30）：
+    // 亚帧 alpha 仅为 0.05，修复后按 NodeId 插值不会因索引重建突跳至终点。
+    REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.05 / 60.0) == NEKOMOTE_OK);
+    const int y_early = render_and_bottommost_y(0);
+
+    // 再推进 0.50 个 tick（alpha = 0.55），平滑推进至约半程
+    REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 0.50 / 60.0) == NEKOMOTE_OK);
+    const int y_mid = render_and_bottommost_y(0);
+
+    // 再推进 1.0 个 tick 抵达终点（alpha 饱和至新位置）
+    REQUIRE(nekomote_wallpaper_advance(wallpaper.get(), 1.0 / 60.0) == NEKOMOTE_OK);
+    const int y_end = render_and_bottommost_y(0);
+    REQUIRE(y_end < kH - 5);
+
+    const int full_span = y_end - y0;
+    INFO("y0=" << y0 << " y_early=" << y_early << " y_mid=" << y_mid << " y_end=" << y_end);
+    REQUIRE(full_span >= 20);
+    REQUIRE((y_early - y0) >= 0);
+    REQUIRE((y_early - y0) < full_span / 3);
+    REQUIRE((y_mid - y0) > full_span / 3);
+    REQUIRE((y_mid - y0) < (full_span * 4) / 5);
+    REQUIRE(f.host.validation_errors == 0);
+}
 #endif

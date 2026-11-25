@@ -713,7 +713,12 @@ int main(int argc, char** argv)
             }
         }
         names_json["version"] = 2;
-        names_json["assets_version"] = nekomote::application::kEngineVersion;
+        if (!names_json.contains("assets_version") || !names_json["assets_version"].is_string() ||
+            !nekomote::application::is_compatible_assets_version(
+                names_json["assets_version"].get<std::string>()))
+        {
+            names_json["assets_version"] = nekomote::application::kCompatibleAssetsVersion;
+        }
         if (!names_json.contains("categories") || !names_json["categories"].is_object())
             names_json["categories"] = Json::object();
         auto& cat = names_json["categories"][category_id];

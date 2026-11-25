@@ -165,6 +165,10 @@ class VkHost
         features13.synchronization2 = VK_TRUE;
         features13.dynamicRendering = VK_TRUE;
         features13.shaderDemoteToHelperInvocation = VK_TRUE;
+        VkPhysicalDeviceFeatures supported_feats{};
+        vkGetPhysicalDeviceFeatures(physical_device, &supported_feats);
+        VkPhysicalDeviceFeatures enabled_feats{};
+        enabled_feats.textureCompressionBC = supported_feats.textureCompressionBC;
         VkDeviceCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         info.pNext = &features13;
@@ -172,6 +176,7 @@ class VkHost
         info.pQueueCreateInfos = &queue;
         info.enabledExtensionCount = 1;
         info.ppEnabledExtensionNames = &extension;
+        info.pEnabledFeatures = &enabled_feats;
         render_vk::check_vk(vkCreateDevice(physical_device, &info, nullptr, &device),
                             "create device");
         vkGetDeviceQueue(device, graphics_family, 0, &graphics_queue);

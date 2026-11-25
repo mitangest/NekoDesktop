@@ -2876,7 +2876,7 @@ void Host::Impl::initialize_wallpaper()
             {
                 throw std::runtime_error(
                     std::string("检测到未标记版本号的旧版 assets 资源目录，当前程序版本为 ") +
-                    expected_ver + "，请使用匹配的 " + expected_ver + " 版本 assets 资源包！");
+                    expected_ver + "，请使用兼容的 0.9.0 系列版本 assets 资源包！");
             }
         }
         check(nekomote_wallpaper_set_assets_dir(wallpaper_, options_.assets.c_str()),
@@ -3818,6 +3818,13 @@ void Host::Impl::refresh_availability()
         (void)vk_presenter_.wait_ready();
 #endif
     host_unavailable_ = unavailable;
+    if (unavailable)
+    {
+        pointer_inside_ = false;
+        interactive_button_held_ = false;
+        if (wallpaper_)
+            (void)nekomote_wallpaper_pointer_leave(wallpaper_);
+    }
     gpu_sampler_.set_active(!unavailable);
     if (!unavailable)
         adaptive_fps_ = 0.0;

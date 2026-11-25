@@ -4,7 +4,22 @@
 
 ---
 
-## [0.9.0] - 2026-11-24
+## [0.9.01] - 2026-11-25
+
+### 修复开始拖拽、指针回桌面、拖动窗口与互动时的偶发撕裂及抽搐问题
+- **三缓冲 VSync 队列令牌同步与突发帧无损合并（[dcomp_vk_presenter.cpp](adapters/win32/dcomp_vk_presenter.cpp)）**：
+  - 将角色交换链与跨 API 共享槽恢复为 `3` 缓冲，并在 `present_thread_main` 出队前先等待 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` 令牌后以 `SyncInterval = 1` 提交；等待期间释放队列锁使主线程突发唤醒的多帧自动合并完整 `char_dirty_union` 与 `char_copy_union`，彻底消除 `SyncInterval = 0` 在 DXGI 翻转队列覆盖未合成帧导致的瓦片脏区丢失与局部画面撕裂。
+  - 将 `retired_char_swapchain` 延迟至新交换链完成至少一拍 DWM VBlank（`char_warmup_frames >= 2`）后再释放，补齐 `d3d_to_vk_sem` 全传输阶段等待掩码、`d3d_ctx->Flush()` 即时冲刷以及完整 `blit_rc` 脏区记录。
+- **常驻全视口容量共享槽零阻塞复用与稳态安全边距扩展（[dcomp_vk_presenter.cpp](adapters/win32/dcomp_vk_presenter.cpp)、[wallpaper_instance.cpp](src/abi/wallpaper_instance.cpp)）**：
+  - 稳态档（Gear 1）与拖拽档（Gear 2）切换或包围盒扩增时常驻复用跨 API `SHARED_NTHANDLE` 纹理槽，消除开始/结束拖拽瞬间同步 `vkDeviceWaitIdle` 与重导入句柄造成的 `25~50 ms` 卡顿跳帧；稳态边距扩充至 `96 px`（`64 px` 桶对齐）并在拖拽松手后等待弹簧余震平息再切回稳态档。
+- **按场景节点 `NodeId` 独立亚帧插值、跨关键帧网格细分桥接与遮挡恢复平滑视线过渡（[wallpaper_instance.cpp](src/abi/wallpaper_instance.cpp)、[geometry_scene.cpp](src/runtime/geometry_scene.cpp)、[host.cpp](adapters/win32/host.cpp)）**：
+  - `SubtickInterpolator` 改为按 `NodeId` 独立匹配前后作者帧顶点段，并对同一精灵在刚体 `2×2` 关键帧（`mesh = false`，`4` 顶点）与曲面变形段（`(nx+1)×(ny+1)` 顶点）之间切换时进行双线性/四角同 UV 桥接插值，彻底解决眨眼/口型切换触发 `BC7` Alpha 网格重建索引（`index_revision` 递增）、局部图层显隐或转头跨越 `0°` 中心关键帧时单层瞬移与全身 `16.6 ms` 突跳抽搐；同时在窗口遮挡暂停时重置 `pointer_leave`，返回桌面时平滑启用三次方视线回归曲线。
+- **程序版本推进至 `0.9.01` 并无缝兼容 `0.9.0` 系列外置资源包（[catalog.hpp](include/nekomote/application/catalog.hpp)、[catalog.cpp](src/application/catalog.cpp)）**：
+  - 将引擎、C ABI、Win32 版本信息与侧边栏底部标识统一推进至 `v0.9.01`，同时保持对 `0.9.0` 系列外置 `assets` 资源包的无缝兼容（严格拒绝 `0.8.0` 及更早异构资源包）。
+
+---
+
+## [0.9.0] - 2026-11-25
 
 ### 大类目录整合与二级折叠控件、全量 BC7 硬件压缩纹理及 Vulkan/AVX2 深度性能优化
 - **版本号升级至 `0.9.0` 与程序/资源版本强绑定防呆校验**：
