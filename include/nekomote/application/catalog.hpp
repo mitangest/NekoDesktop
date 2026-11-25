@@ -8,7 +8,7 @@
 namespace nekomote::application
 {
 
-inline constexpr const char* kEngineVersion = "0.9.01";
+inline constexpr const char* kEngineVersion = "0.9.02";
 inline constexpr const char* kCompatibleAssetsVersion = "0.9.0";
 
 inline constexpr bool is_compatible_assets_version(std::string_view ver) noexcept

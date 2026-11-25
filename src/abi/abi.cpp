@@ -503,7 +503,7 @@ extern "C"
 
     const char* nekomote_version(void)
     {
-        return "0.9.01";
+        return "0.9.02";
     }
 
     /* ---- Asset loading ---- */

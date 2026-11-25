@@ -1204,15 +1204,28 @@ class InputShieldWorker
                     const int sx = static_cast<int>(target_pt.x) - kShieldHalf;
                     const int sy = static_cast<int>(target_pt.y) - kShieldHalf;
                     HWND ref_anchor = anchor ? anchor : progman;
-                    HWND prev = ref_anchor ? ::GetWindow(ref_anchor, GW_HWNDPREV) : nullptr;
-                    while (prev && prev == hwnd)
-                        prev = ::GetWindow(prev, GW_HWNDPREV);
-                    const UINT flags = shown_once
-                                           ? (SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOSENDCHANGING |
-                                              SWP_NOREDRAW)
-                                           : (SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING);
-                    (void)::SetWindowPos(hwnd, prev ? prev : HWND_TOP, sx, sy, kShieldSize,
-                                         kShieldSize, flags);
+                    const bool already_ordered =
+                        shown_once && ref_anchor && (::GetWindow(hwnd, GW_HWNDNEXT) == ref_anchor);
+                    if (already_ordered)
+                    {
+                        // 拦截窗已紧邻桌面锚点正上方，从屏外停泊位恢复时保持 SWP_NOZORDER，避免指针进入角色瞬间触发 DWM 顶层 Z 序重排闪动。
+                        (void)::SetWindowPos(hwnd, nullptr, sx, sy, kShieldSize, kShieldSize,
+                                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE |
+                                                 SWP_NOSENDCHANGING | SWP_NOREDRAW);
+                    }
+                    else
+                    {
+                        HWND prev = ref_anchor ? ::GetWindow(ref_anchor, GW_HWNDPREV) : nullptr;
+                        while (prev && prev == hwnd)
+                            prev = ::GetWindow(prev, GW_HWNDPREV);
+                        const UINT flags = shown_once
+                                               ? (SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOSENDCHANGING |
+                                                  SWP_NOREDRAW)
+                                               : (SWP_NOACTIVATE | SWP_SHOWWINDOW |
+                                                  SWP_NOSENDCHANGING);
+                        (void)::SetWindowPos(hwnd, prev ? prev : HWND_TOP, sx, sy, kShieldSize,
+                                             kShieldSize, flags);
+                    }
                     shown_once = true;
                     shield_x_.store(sx, std::memory_order_relaxed);
                     shield_y_.store(sy, std::memory_order_relaxed);
@@ -3932,8 +3945,27 @@ void Host::Impl::render()
             check_now >= next_zorder_check_)
         {
             next_zorder_check_ = check_now + std::chrono::seconds(1);
-            // 确保壁纸窗口在 Progman 子窗口层级中始终紧贴 SHELLDLL_DefView 之后、静态壁纸 WorkerW 之前。
-            if (::GetWindow(desktop_target_.def_view, GW_HWNDNEXT) != hwnd_)
+            // 确保壁纸窗口在 Progman 子窗口层级中位于 SHELLDLL_DefView 之后、静态壁纸 WorkerW 之前；
+            // 容忍 Explorer 在点击桌面时插入内部辅助子窗口，避免无谓调用 SetWindowPos 扰动 DComp 视觉树。
+            bool found_self = false;
+            bool worker_before_self = false;
+            HWND sib = ::GetWindow(desktop_target_.def_view, GW_HWNDNEXT);
+            for (int step = 0; sib != nullptr && step < 32;
+                 ++step, sib = ::GetWindow(sib, GW_HWNDNEXT))
+            {
+                if (sib == hwnd_)
+                {
+                    found_self = true;
+                    break;
+                }
+                wchar_t scls[32]{};
+                if (::GetClassNameW(sib, scls, 32) > 0 && std::wcscmp(scls, L"WorkerW") == 0)
+                {
+                    worker_before_self = true;
+                    break;
+                }
+            }
+            if (!found_self || worker_before_self)
             {
                 (void)::SetWindowPos(hwnd_, desktop_target_.def_view, 0, 0, 0, 0,
                                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |

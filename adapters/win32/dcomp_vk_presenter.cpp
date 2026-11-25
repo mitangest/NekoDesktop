@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -33,11 +34,12 @@ namespace
 
 constexpr std::uint64_t kGpuWaitNs = 5'000'000'000ULL;
 constexpr std::size_t kBgSlotCount = 2;
-constexpr std::size_t kCharSlotCount = 3;
+constexpr std::size_t kCharSlotCount = 4;
 constexpr std::size_t kUiSlotCount = 2;
 constexpr std::size_t kUiLayerCount = NEKOMOTE_VK_UI_LAYER_COUNT;
 constexpr std::size_t kCharSwapBufferCount = 3;
-constexpr std::size_t kDirtyHistoryCount = kCharSwapBufferCount - 1;
+constexpr std::size_t kCharPresentHistoryCount = 16;
+constexpr std::size_t kCharCopyHistoryCount = 8;
 
 int align_up_32(int v) noexcept
 {
@@ -236,6 +238,7 @@ void record_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old_l, VkI
             break;
         case VK_IMAGE_LAYOUT_GENERAL:
             src_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            src_access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
             break;
         default:
             break;
@@ -256,7 +259,8 @@ void record_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout old_l, VkI
             dst_access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
             break;
         case VK_IMAGE_LAYOUT_GENERAL:
-            dst_stage = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+            dst_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            dst_access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
             break;
         default:
             break;
@@ -413,6 +417,7 @@ struct DCompVkPresenter::Impl
     ID3D11Fence* d3d_to_vk_fence = nullptr;
     HANDLE d3d_to_vk_nt = nullptr;
     HANDLE d3d_idle_event = nullptr;
+    HANDLE d3d_worker_event = nullptr;
 
     IDCompositionDevice* dcomp_device = nullptr;
     IDCompositionTarget* dcomp_target = nullptr;
@@ -425,10 +430,19 @@ struct DCompVkPresenter::Impl
     int bg_surf_h = 0;
     bool bg_visual_attached = false;
 
+    struct CharPresentRecord
+    {
+        std::chrono::steady_clock::time_point tp{};
+        UINT present_id = 0;
+        bool present_id_valid = false;
+        UINT stats_before = 0;
+        bool stats_before_valid = false;
+        RECT dirty_union{};
+        RECT copy_rc{};
+    };
+
     IDXGISwapChain1* char_swapchain = nullptr;
     IDXGISwapChain1* retired_char_swapchain = nullptr;
-    HANDLE char_latency_waitable = nullptr;
-    bool has_char_latency_token = false;
     int char_swap_w = 0;
     int char_swap_h = 0;
     int char_swap_left = 0;
@@ -437,8 +451,9 @@ struct DCompVkPresenter::Impl
     bool char_swap_drag_mode = false;
     bool char_visual_attached = false;
     std::size_t char_warmup_frames = 0;
-    std::array<RECT, kDirtyHistoryCount> char_recent_dirty{};
-    std::size_t char_recent_head = 0;
+    std::array<CharPresentRecord, kCharPresentHistoryCount> char_present_history{};
+    std::size_t char_present_hist_head = 0;
+    std::size_t char_present_hist_count = 0;
 
     std::array<UiLayerState, kUiLayerCount> ui_layers{};
 
@@ -611,29 +626,7 @@ struct DCompVkPresenter::Impl
             PresentJob job{};
             {
                 std::unique_lock<std::mutex> lock(present_mutex_);
-                for (;;)
-                {
-                    present_cv_.wait(lock, [this] { return present_stopping || queued_job_.valid; });
-                    if (present_stopping)
-                        break;
-                    const bool want_char_present =
-                        !queued_job_.is_legacy && queued_job_.has_char &&
-                        queued_job_.char_visible && queued_job_.char_slot_idx >= 0 &&
-                        char_swapchain != nullptr;
-                    if (!want_char_present || !char_latency_waitable || has_char_latency_token)
-                        break;
-                    // 在出队前等待 DWM 消费上一帧翻转缓冲（置 present_busy 防止销毁竞态）：
-                    // 等待期间释放互斥锁，使主线程突发的多帧自动在 queued_job_ 中合并完整脏矩形并集，根除覆盖丢帧导致的瓦片撕裂。
-                    HANDLE wait_obj = char_latency_waitable;
-                    present_busy = true;
-                    lock.unlock();
-                    const DWORD wr = ::WaitForSingleObject(wait_obj, 33U);
-                    lock.lock();
-                    present_busy = false;
-                    if (wr == WAIT_OBJECT_0 && char_latency_waitable == wait_obj)
-                        has_char_latency_token = true;
-                    break;
-                }
+                present_cv_.wait(lock, [this] { return present_stopping || queued_job_.valid; });
                 if (present_stopping)
                 {
                     present_busy = false;
@@ -655,6 +648,7 @@ struct DCompVkPresenter::Impl
             int frame_rc = 0;
             bool need_dcomp_commit = false;
             bool touched_d3d_shared = false;
+            std::uint64_t signaled_d3d_done = 0;
 
             if (job.vk_done_val > 0)
             {
@@ -839,27 +833,127 @@ struct DCompVkPresenter::Impl
                                     present_union = fallback;
                                 }
 
-                                const UINT sync_interval =
-                                    (!char_latency_waitable || has_char_latency_token) ? 1U : 0U;
-                                const bool warmup =
-                                    (char_warmup_frames < kCharSwapBufferCount) ||
-                                    (sync_interval == 0U);
+                                const auto now_tp = std::chrono::steady_clock::now();
+                                DXGI_FRAME_STATISTICS frame_stats{};
+                                const bool stats_ok =
+                                    SUCCEEDED(char_swapchain->GetFrameStatistics(&frame_stats));
+                                const bool warmup = (char_warmup_frames < kCharSwapBufferCount);
+
                                 RECT cur_copy = rect_nonempty(job.char_copy_union)
                                                     ? job.char_copy_union
                                                     : present_union;
+                                cur_copy = union_win_rect(cur_copy, present_union);
                                 cur_copy.left = std::clamp<LONG>(cur_copy.left, 0, full_rc.right);
                                 cur_copy.top = std::clamp<LONG>(cur_copy.top, 0, full_rc.bottom);
                                 cur_copy.right = std::clamp<LONG>(cur_copy.right, 0, full_rc.right);
                                 cur_copy.bottom =
                                     std::clamp<LONG>(cur_copy.bottom, 0, full_rc.bottom);
                                 if (!rect_nonempty(cur_copy))
-                                    cur_copy = present_union;
+                                    cur_copy = full_rc;
 
-                                RECT copy_rc = warmup ? full_rc : cur_copy;
+                                // 以 SyncInterval = 0 锁定纯 Composed: Flip 合成路径，彻底杜绝核显硬件 MPO 叠加平面升降级闪烁；
+                                // 同时借助 DXGI 帧统计精确检测同一 VBlank 周期内尚未翻转的突发提交并无损合并脏矩形，消除覆盖丢帧撕裂。
+                                RECT burst_present_union{};
+                                bool burst_detected = false;
+                                if (!warmup && char_present_hist_count > 0)
+                                {
+                                    const std::size_t newest_idx =
+                                        (char_present_hist_head + kCharPresentHistoryCount - 1U) %
+                                        kCharPresentHistoryCount;
+                                    const CharPresentRecord& prev_rec =
+                                        char_present_history[newest_idx];
+                                    const auto since_prev = now_tp - prev_rec.tp;
+                                    if (stats_ok && prev_rec.stats_before_valid)
+                                    {
+                                        if (frame_stats.PresentCount == prev_rec.stats_before &&
+                                            since_prev < std::chrono::milliseconds(35))
+                                        {
+                                            burst_detected = true;
+                                        }
+                                        else if (prev_rec.present_id_valid &&
+                                                 static_cast<std::int32_t>(
+                                                     prev_rec.present_id -
+                                                     frame_stats.PresentCount) >= 2 &&
+                                                 since_prev < std::chrono::milliseconds(35))
+                                        {
+                                            burst_detected = true;
+                                        }
+                                    }
+                                    else if (since_prev < std::chrono::milliseconds(18))
+                                    {
+                                        burst_detected = true;
+                                    }
+
+                                    if (burst_detected)
+                                    {
+                                        for (std::size_t hi = 0; hi < char_present_hist_count; ++hi)
+                                        {
+                                            const std::size_t idx =
+                                                (char_present_hist_head + kCharPresentHistoryCount -
+                                                 1U - hi) %
+                                                kCharPresentHistoryCount;
+                                            const CharPresentRecord& rec =
+                                                char_present_history[idx];
+                                            const bool same_unflipped_epoch =
+                                                stats_ok && rec.stats_before_valid &&
+                                                (rec.stats_before == frame_stats.PresentCount) &&
+                                                ((now_tp - rec.tp) < std::chrono::milliseconds(50));
+                                            const bool recent_window =
+                                                (now_tp - rec.tp) < std::chrono::milliseconds(22);
+                                            if (same_unflipped_epoch || recent_window)
+                                            {
+                                                burst_present_union = union_win_rect(
+                                                    burst_present_union, rec.dirty_union);
+                                            }
+                                            else
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (!warmup && burst_detected && rect_nonempty(burst_present_union))
+                                {
+                                    present_union =
+                                        union_win_rect(present_union, burst_present_union);
+                                    present_rects[0] = present_union;
+                                    present_count = 1U;
+                                }
+
+                                const RECT recorded_copy = union_win_rect(cur_copy, present_union);
+                                RECT copy_rc = warmup ? full_rc : recorded_copy;
                                 if (!warmup)
                                 {
-                                    for (const RECT& hist : char_recent_dirty)
-                                        copy_rc = union_win_rect(copy_rc, hist);
+                                    const std::size_t copy_lookback =
+                                        std::min(char_present_hist_count, kCharCopyHistoryCount);
+                                    for (std::size_t hi = 0; hi < copy_lookback; ++hi)
+                                    {
+                                        const std::size_t idx =
+                                            (char_present_hist_head + kCharPresentHistoryCount -
+                                             1U - hi) %
+                                            kCharPresentHistoryCount;
+                                        copy_rc = union_win_rect(
+                                            copy_rc, char_present_history[idx].copy_rc);
+                                    }
+                                    for (std::size_t hi = copy_lookback;
+                                         hi < char_present_hist_count; ++hi)
+                                    {
+                                        const std::size_t idx =
+                                            (char_present_hist_head + kCharPresentHistoryCount -
+                                             1U - hi) %
+                                            kCharPresentHistoryCount;
+                                        if ((now_tp - char_present_history[idx].tp) <
+                                            std::chrono::milliseconds(60))
+                                        {
+                                            copy_rc = union_win_rect(
+                                                copy_rc, char_present_history[idx].copy_rc);
+                                        }
+                                        else
+                                        {
+                                            break;
+                                        }
+                                    }
                                     copy_rc.left =
                                         std::clamp<LONG>(copy_rc.left, 0, full_rc.right);
                                     copy_rc.top = std::clamp<LONG>(copy_rc.top, 0, full_rc.bottom);
@@ -891,12 +985,6 @@ struct DCompVkPresenter::Impl
                                 backbuf->Release();
                                 touched_d3d_shared = true;
 
-                                char_recent_dirty[char_recent_head] =
-                                    warmup ? full_rc : cur_copy;
-                                char_recent_head = (char_recent_head + 1U) % kDirtyHistoryCount;
-                                if (char_warmup_frames < kCharSwapBufferCount)
-                                    ++char_warmup_frames;
-
                                 const bool full_present =
                                     warmup ||
                                     (present_count == 1U && present_rects[0].left == 0 &&
@@ -906,17 +994,36 @@ struct DCompVkPresenter::Impl
                                 HRESULT phr = S_OK;
                                 if (full_present)
                                 {
-                                    phr = char_swapchain->Present(sync_interval, 0);
+                                    phr = char_swapchain->Present(0U, 0U);
                                 }
                                 else
                                 {
                                     DXGI_PRESENT_PARAMETERS pp{};
                                     pp.DirtyRectsCount = static_cast<UINT>(present_count);
                                     pp.pDirtyRects = present_rects.data();
-                                    phr = char_swapchain->Present1(sync_interval, 0, &pp);
+                                    phr = char_swapchain->Present1(0U, 0U, &pp);
                                 }
-                                if (char_latency_waitable && has_char_latency_token)
-                                    has_char_latency_token = false;
+
+                                if (SUCCEEDED(phr))
+                                {
+                                    UINT last_present_id = 0;
+                                    const bool last_id_ok = SUCCEEDED(
+                                        char_swapchain->GetLastPresentCount(&last_present_id));
+                                    char_present_history[char_present_hist_head] =
+                                        CharPresentRecord{now_tp,
+                                                          last_present_id,
+                                                          last_id_ok,
+                                                          frame_stats.PresentCount,
+                                                          stats_ok,
+                                                          full_present ? full_rc : present_union,
+                                                          warmup ? full_rc : recorded_copy};
+                                    char_present_hist_head =
+                                        (char_present_hist_head + 1U) % kCharPresentHistoryCount;
+                                    if (char_present_hist_count < kCharPresentHistoryCount)
+                                        ++char_present_hist_count;
+                                    if (char_warmup_frames < kCharSwapBufferCount)
+                                        ++char_warmup_frames;
+                                }
 
                                 if (is_device_lost_hr(phr))
                                 {
@@ -931,20 +1038,49 @@ struct DCompVkPresenter::Impl
                                 }
                                 else if (!char_visual_attached)
                                 {
-                                    // 先完成新交换链首帧 Present(1,0)，再在同一 DComp 事务中原子提交精确整数偏移与新交换链绑定，零闪烁无缝切换。
-                                    const int ox =
-                                        job.has_char_offset ? job.char_visual_x : char_swap_left;
-                                    const int oy =
-                                        job.has_char_offset ? job.char_visual_y : char_swap_top;
-                                    (void)char_visual->SetOffsetX(static_cast<float>(ox));
-                                    (void)char_visual->SetOffsetY(static_cast<float>(oy));
-                                    (void)char_visual->SetContent(char_swapchain);
-                                    char_visual_attached = true;
-                                    need_dcomp_commit = true;
+                                    // 切档建立新交换链首帧时，先在呈现工作线程内冲刷并等待 GPU 完成首帧拷贝与 Present(0,0)，
+                                    // 确保新交换链前台缓冲区已真实就绪后再通过 DComp Commit 原子替换旧交换链，彻底根除首拍空缓冲闪动。
+                                    if (d3d_ctx4 && d3d_to_vk_fence)
+                                    {
+                                        const std::uint64_t first_done = ++d3d_timeline_value;
+                                        if (SUCCEEDED(
+                                                d3d_ctx4->Signal(d3d_to_vk_fence, first_done)))
+                                        {
+                                            d3d_ctx->Flush();
+                                            signaled_d3d_done = first_done;
+                                            touched_d3d_shared = false;
+                                            if (d3d_worker_event &&
+                                                d3d_to_vk_fence->GetCompletedValue() < first_done &&
+                                                SUCCEEDED(d3d_to_vk_fence->SetEventOnCompletion(
+                                                    first_done, d3d_worker_event)))
+                                            {
+                                                (void)::WaitForSingleObject(d3d_worker_event, 250U);
+                                            }
+                                        }
+                                        else
+                                        {
+                                            frame_rc = -1;
+                                        }
+                                    }
+                                    if (frame_rc == 0)
+                                    {
+                                        const int ox =
+                                            job.has_char_offset ? job.char_visual_x : char_swap_left;
+                                        const int oy =
+                                            job.has_char_offset ? job.char_visual_y : char_swap_top;
+                                        (void)char_visual->SetOffsetX(static_cast<float>(ox));
+                                        (void)char_visual->SetOffsetY(static_cast<float>(oy));
+                                        (void)char_visual->SetContent(char_swapchain);
+                                        char_visual_attached = true;
+                                        need_dcomp_commit = true;
+                                    }
                                 }
-                                else if (retired_char_swapchain && char_warmup_frames >= 2U)
+                                else if (retired_char_swapchain &&
+                                         char_warmup_frames >= kCharSwapBufferCount)
                                 {
-                                    // 待新交换链已在 DWM 完成至少一整拍 VBlank 显示后再释放退役交换链，杜绝 Commit 异步生效前的闪烁。
+                                    // 等待 DComp 确保完成新交换链绑定事务后再释放退役交换链，杜绝切换瞬间抽空旧缓冲。
+                                    if (dcomp_device)
+                                        (void)dcomp_device->WaitForCommitCompletion();
                                     safe_release(retired_char_swapchain);
                                 }
                             }
@@ -1067,7 +1203,7 @@ struct DCompVkPresenter::Impl
                 }
             }
 
-            std::uint64_t d3d_done = 0;
+            std::uint64_t d3d_done = signaled_d3d_done;
             if (touched_d3d_shared && d3d_ctx4 && d3d_to_vk_fence)
             {
                 d3d_done = ++d3d_timeline_value;
@@ -1272,12 +1408,6 @@ struct DCompVkPresenter::Impl
             for (auto& s : char_slots)
                 destroy_single_slot(s);
         }
-        if (char_latency_waitable)
-        {
-            ::CloseHandle(char_latency_waitable);
-            char_latency_waitable = nullptr;
-        }
-        has_char_latency_token = false;
         if (retired_char_swapchain)
         {
             if (dcomp_device)
@@ -1307,8 +1437,9 @@ struct DCompVkPresenter::Impl
         char_swap_opaque = false;
         char_swap_drag_mode = false;
         char_warmup_frames = 0;
-        char_recent_dirty = {};
-        char_recent_head = 0;
+        char_present_history = {};
+        char_present_hist_head = 0;
+        char_present_hist_count = 0;
         next_char_slot = 0;
     }
 
@@ -1353,12 +1484,6 @@ struct DCompVkPresenter::Impl
         legacy_visual_attached = false;
 
         safe_release(bg_surface);
-        if (char_latency_waitable)
-        {
-            ::CloseHandle(char_latency_waitable);
-            char_latency_waitable = nullptr;
-        }
-        has_char_latency_token = false;
         safe_release(retired_char_swapchain);
         safe_release(char_swapchain);
         safe_release(legacy_swapchain);
@@ -1370,8 +1495,9 @@ struct DCompVkPresenter::Impl
         char_swap_drag_mode = false;
         legacy_w = legacy_h = 0;
         char_warmup_frames = 0;
-        char_recent_dirty = {};
-        char_recent_head = 0;
+        char_present_history = {};
+        char_present_hist_head = 0;
+        char_present_hist_count = 0;
         next_bg_slot = next_char_slot = 0;
 
         pending = false;
@@ -1452,6 +1578,11 @@ struct DCompVkPresenter::Impl
         {
             ::CloseHandle(d3d_idle_event);
             d3d_idle_event = nullptr;
+        }
+        if (d3d_worker_event)
+        {
+            ::CloseHandle(d3d_worker_event);
+            d3d_worker_event = nullptr;
         }
         safe_release(vk_to_d3d_fence);
         safe_release(d3d_to_vk_fence);
@@ -1645,28 +1776,10 @@ struct DCompVkPresenter::Impl
         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         scd.AlphaMode =
             opaque_char_backdrop ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED;
-        scd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        scd.Flags = 0U;
 
-        HRESULT hr = dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr,
-                                                                 &char_swapchain);
-        if (FAILED(hr) || !char_swapchain)
-        {
-            scd.Flags = 0U;
-            hr = dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr,
-                                                             &char_swapchain);
-        }
-        else
-        {
-            IDXGISwapChain2* sc2 = nullptr;
-            if (SUCCEEDED(char_swapchain->QueryInterface(__uuidof(IDXGISwapChain2),
-                                                         reinterpret_cast<void**>(&sc2))) &&
-                sc2)
-            {
-                (void)sc2->SetMaximumFrameLatency(1U);
-                char_latency_waitable = sc2->GetFrameLatencyWaitableObject();
-                safe_release(sc2);
-            }
-        }
+        const HRESULT hr = dxgi_factory->CreateSwapChainForComposition(d3d_device, &scd, nullptr,
+                                                                       &char_swapchain);
         if (FAILED(hr) || !char_swapchain)
         {
             std::fprintf(stderr, "[dcomp_vk] CreateSwapChainForComposition(char) failed: 0x%08lx\n",
@@ -1718,8 +1831,9 @@ struct DCompVkPresenter::Impl
         char_swap_drag_mode = drag_mode;
         char_visual_attached = false;
         char_warmup_frames = 0;
-        char_recent_dirty = {};
-        char_recent_head = 0;
+        char_present_history = {};
+        char_present_hist_head = 0;
+        char_present_hist_count = 0;
         next_char_slot = 0;
         DebugLogManager::instance().logf(
             "dcomp_vk", "char swapchain created: %dx%d at (%d,%d) gear=%s alpha=%s", cw, ch, vis_x,
@@ -2235,6 +2349,7 @@ void DCompVkPresenter::init(HWND hwnd, std::string_view pci_selector, bool trans
             }
 
             p.d3d_idle_event = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            p.d3d_worker_event = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
             VkSemaphoreTypeCreateInfo stci{};
             stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;

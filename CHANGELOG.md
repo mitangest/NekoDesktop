@@ -4,6 +4,21 @@
 
 ---
 
+## [0.9.02] - 2026-11-25
+
+### 根治拖拽角色、点击桌面空白处及指针移入角色时的画面闪动问题
+- **锁定 `Composed: Flip` 合成路径并接入 DXGI 帧统计防覆盖合并（[dcomp_vk_presenter.cpp](adapters/win32/dcomp_vk_presenter.cpp)）**：
+  - 移除角色交换链 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` 标志与 `SyncInterval = 1`，恢复 4 共享槽 + 3 缓冲交换链并以 `SyncInterval = 0`（`Present(0, 0)` / `Present1(0, 0)`）呈现，使不透明 `DXGI_ALPHA_MODE_IGNORE` 角色交换链在原生显示核显（如 `AMD Radeon 610M`）上 100% 锁定 `Composed: Flip` 合成路径，彻底根除鼠标从外部窗口移入角色（`InputShield` 半透明层覆盖）或点击桌面空白处（`Progman` 焦点/框选层刷新）触发硬件 MPO 叠加平面频繁升降级导致的瞬时闪动。
+  - 接入 `IDXGISwapChain::GetFrameStatistics` 与 `GetLastPresentCount` 实时追踪未完成 DWM 翻转的突发提交，在同一 VBlank 内连续提交时自动无损合并 `pDirtyRects` 并维护多帧同卡拷贝历史，兼顾静置 `12` 路非重叠瓦片低占用与拖拽突发帧零撕裂、零残影。
+- **消除双档交换链切换首帧 GPU/CPU 异步 `Commit()` 竞态与 RDNA2 缓存可见性隐患（[dcomp_vk_presenter.cpp](adapters/win32/dcomp_vk_presenter.cpp)）**：
+  - 在稳态档（Gear 1）与拖拽档（Gear 2）切换建立新交换链首帧时，先在后台呈现线程信号量冲刷并等待 GPU 完成首帧渲染拷贝与 `Present(0, 0)` 后，再向 DComp 提交 `SetOffsetX/Y + SetContent + Commit()` 事务，并在退役旧交换链前调用 `WaitForCommitCompletion()`，彻底消除切档瞬间 DWM 提前采样未翻转空缓冲导致的角色消失闪动；同时补齐 `VK_IMAGE_LAYOUT_GENERAL` 全命令阶段读写可见性屏障以保证 RDNA2 共享纹理缓存一致性。
+- **消除输入拦截窗与 `Progman` 子窗口无谓 Z 序重排（[host.cpp](adapters/win32/host.cpp)）**：
+  - `InputShieldWorker` 从屏外停泊位恢复至角色上方时，若已紧邻桌面锚点正上方则附加 `SWP_NOZORDER` 仅做坐标平移；`Progman` 子窗口层级自检改为遍历校验位于 `SHELLDLL_DefView` 之后且早于 `WorkerW`，避免点击桌面时与 `explorer.exe` 内部辅助子窗口争抢 Z 序。
+- **程序版本推进至 `0.9.02`（[catalog.hpp](include/nekomote/application/catalog.hpp)、[abi.cpp](src/abi/abi.cpp)、[menu.cpp](src/ui/menu.cpp)）**：
+  - 将主程序、C ABI、Win32 版本信息与控制面板页脚推进至 `v0.9.02`，无缝兼容 `0.9.0` 系列外置 `assets` 资源包并避免远端 Git 标签冲突。
+
+---
+
 ## [0.9.01] - 2026-11-25
 
 ### 修复开始拖拽、指针回桌面、拖动窗口与互动时的偶发撕裂及抽搐问题
