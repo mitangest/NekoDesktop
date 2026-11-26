@@ -745,10 +745,15 @@ struct DCompVkPresenter::Impl
                                     {
                                         frame_rc = 1;
                                     }
-                                    else if (!bg_visual_attached)
+                                    else
                                     {
-                                        (void)bg_visual->SetContent(bg_surface);
-                                        bg_visual_attached = true;
+                                        if (!bg_visual_attached)
+                                        {
+                                            (void)bg_visual->SetContent(bg_surface);
+                                            bg_visual_attached = true;
+                                        }
+                                        // IDCompositionSurface::EndDraw 必须配合 dcomp_device->Commit() 才会推送至 DWM 合成；
+                                        // 每次背景更新均立即标记提交，确保无需移动鼠标即可同步完整刷新整张桌面背景。
                                         need_dcomp_commit = true;
                                     }
                                 }

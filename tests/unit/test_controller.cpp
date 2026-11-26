@@ -1474,9 +1474,12 @@ TEST_CASE("Queued background changes persist only the latest user choice", "[con
     {
         controller.request_clear_background();
         controller.request_switch_background(0);
+        REQUIRE(controller.has_pending_background());
         const auto request = controller.poll_background();
+        REQUIRE_FALSE(controller.has_pending_background());
         REQUIRE(request);
         REQUIRE(request->action == BackgroundAction::Switch);
+        REQUIRE(request->fade_duration == 0.0);
         controller.confirm_background(0, nekomote::TextureId{1}, nekomote::TextureId{1}, 1, 1, 0);
         REQUIRE(WallpaperConfig::load(fixture.path / "panel.json").background == "first");
     }

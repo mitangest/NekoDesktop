@@ -90,7 +90,7 @@ class WallpaperInstance
     nekomote_error render_ui(float dt);
     [[nodiscard]] bool needs_render() const noexcept
     {
-        return presentation_dirty_;
+        return presentation_dirty_ || controller_.has_pending_background();
     }
 
     nekomote_error pointer_move(double x, double y,

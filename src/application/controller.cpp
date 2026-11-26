@@ -572,8 +572,16 @@ std::optional<BackgroundRequest> WallpaperController::poll_background()
             const auto path = bg.type == BackgroundType::Dynamic
                                   ? bg.path_for_phase(static_cast<std::size_t>(current_bg_phase_))
                                   : bg.path();
+            // 用户手动切换背景时直接执行一次完整桌面背景更新（fade_duration = 0），免除重复解码旧图与多帧全屏表面分配；
+            // 分时段动态背景跨现实时间点自动切换时保留平滑过渡时长。
+            const double fade_sec =
+                background_preference_pending_
+                    ? 0.0
+                    : (bg.type == BackgroundType::Dynamic
+                           ? static_cast<double>(bg.transition_seconds)
+                           : static_cast<double>(config_.background_fade_seconds));
             return BackgroundRequest{BackgroundAction::Switch, target_background_index_, path,
-                                     static_cast<double>(config_.background_fade_seconds)};
+                                     fade_sec};
         }
     }
     if (need_bg_clear_)

@@ -679,7 +679,7 @@ void WallpaperInstance::apply_background(const std::filesystem::path& path, doub
 #endif
 
     const auto [new_w, new_h] = resolve_bg_dims(new_image);
-    if (!controller_.has_background() || fade_duration <= 0)
+    if (!controller_.has_background() || fade_duration <= 0 || paused_)
     {
         const TextureId id{1};
         if (backend_ == WallpaperBackend::OpenGL)
@@ -1288,7 +1288,7 @@ nekomote_error WallpaperInstance::render_frame()
     }
 #endif
     // A later advance(0) can set this again when asynchronous work completes.
-    presentation_dirty_ = false;
+    presentation_dirty_ = controller_.has_pending_background();
     return NEKOMOTE_OK;
 }
 
@@ -2282,7 +2282,7 @@ nekomote_error WallpaperInstance::prepare_vk_layers(float ui_dt, bool force_refr
         out_plan->char_dirty = char_dirty ? 1 : 0;
 
     layered_vk_.prepared_used_triangle_diff = used_triangle_diff;
-    presentation_dirty_ = false;
+    presentation_dirty_ = controller_.has_pending_background();
 
     out_plan->frame_dirty = (bg_dirty || char_dirty || char_offset_dirty || any_ui_dirty) ? 1 : 0;
     return NEKOMOTE_OK;

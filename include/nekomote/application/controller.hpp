@@ -142,6 +142,10 @@ class WallpaperController
     // === Background ===
     void request_switch_background(int index);
     void request_clear_background();
+    bool has_pending_background() const noexcept
+    {
+        return need_bg_switch_ || need_bg_clear_;
+    }
     std::optional<BackgroundRequest> poll_background();
     void confirm_background(int background_index, TextureId old_id, TextureId new_id, int width,
                             int height, double fade_duration);

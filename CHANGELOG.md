@@ -4,6 +4,16 @@
 
 ---
 
+## [0.9.4] - 2026-11-26
+
+### 修复切换背景时仅刷新角色周围区域、需移动鼠标才更新全屏桌面的问题
+- **背景表面 `EndDraw` 后立即提交 DirectComposition 事务并单次完整更新背景（[dcomp_vk_presenter.cpp](adapters/win32/dcomp_vk_presenter.cpp)、[controller.cpp](src/application/controller.cpp)、[wallpaper_instance.cpp](src/abi/wallpaper_instance.cpp)）**：
+  - 修复 `DCompVkPresenter::present_thread_main` 在 `bg_visual` 已绑定状态下完成 `bg_surface->EndDraw()` 后漏设 `need_dcomp_commit = true` 的缺陷，使每次背景绘制完成后当帧立即调用 `dcomp_device->Commit()` 同步提交整张桌面背景至 DWM，无需移动鼠标唤醒 UI 层即可完整生效。
+  - 用户手动切换背景时直接执行一次完整桌面背景与角色内联底图同步更新（`fade_duration = 0`），省去重复解码旧图与连续多帧全屏表面分配（仅分时段动态背景自动跨时段保留平滑淡入）；同时保留 `draw_ui` 阶段产生的待处理背景请求标记，确保暂停状态下点击切换背景同样即时生效。
+  - 主程序修订版本号推进至 **`v0.9.4`**，继续无缝使用 `v0.9.x` 外置 `assets` 资源包。
+
+---
+
 ## [0.9.3] - 2026-11-26
 
 ### 规范化主程序与外置 `assets` 双仓库版本号映射体系

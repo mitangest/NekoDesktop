@@ -273,7 +273,7 @@ TEST_CASE("Sidebar scroll keeps the header and project footer fixed", "[ui_menu]
         return call->y;
     };
     const float title_y = text_y("NekoDesktop");
-    const float footer_y = text_y("NekoDesktop v0.9.3 · mitang");
+    const float footer_y = text_y("NekoDesktop v0.9.4 · mitang");
     const float first_group_y = text_y("巧克力");
     REQUIRE(footer_y >= footer_top);
     REQUIRE(footer_y + 12.0f <= sidebar.y + sidebar.height);
@@ -284,7 +284,7 @@ TEST_CASE("Sidebar scroll keeps the header and project footer fixed", "[ui_menu]
         REQUIRE(sidebar.scroll_y > 0.0f);
         REQUIRE(sidebar.scroll_y < 1000000.0f);
         REQUIRE(text_y("NekoDesktop") == title_y);
-        REQUIRE(text_y("NekoDesktop v0.9.3 · mitang") == footer_y);
+        REQUIRE(text_y("NekoDesktop v0.9.4 · mitang") == footer_y);
         if (scroll == 64.0f)
             REQUIRE(text_y("巧克力") == first_group_y - sidebar.scroll_y);
         else
@@ -529,7 +529,7 @@ TEST_CASE("Footer centering follows initialization of the same font object", "[u
     if (!metrics.init("", 24))
         SKIP("No system font available for footer metric integration");
     fixture.render();
-    const char* footer = "NekoDesktop v0.9.3 · mitang";
+    const char* footer = "NekoDesktop v0.9.4 · mitang";
     const auto* label = fixture.painter.find(footer);
     REQUIRE(label);
     const auto width = metrics.text_width(footer, 12);
