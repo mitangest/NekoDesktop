@@ -337,19 +337,6 @@ int migrate_layout(const fs::path& assets_dir)
                     if (!fs::exists(dest))
                         fs::rename(paths[i], dest);
                 }
-                const auto config_path = group_dir / "config.json";
-                if (!fs::exists(config_path))
-                {
-                    Json config = Json::object();
-                    config["phases"] = Json::array({
-                        Json::object({{"image", "A.png"}, {"start", "06:00"}}),
-                        Json::object({{"image", "B.png"}, {"start", "16:00"}}),
-                        Json::object({{"image", "C.png"}, {"start", "18:00"}}),
-                    });
-                    config["transition_seconds"] = 1.8;
-                    std::ofstream cf(config_path);
-                    cf << config.dump(2) << '\n';
-                }
                 dyn_names_json[group] = group;
             }
             if (!dyn_names_json.empty())
@@ -718,6 +705,18 @@ int main(int argc, char** argv)
                 names_json["assets_version"].get<std::string>()))
         {
             names_json["assets_version"] = nekomote::application::kCompatibleAssetsVersion;
+        }
+        if (!names_json.contains("dynamic_schedule") || !names_json["dynamic_schedule"].is_object())
+        {
+            names_json["dynamic_schedule"] = Json::object({
+                {"transition_seconds", 1.8},
+                {"phases",
+                 Json::array({
+                     Json::object({{"image", "A"}, {"start", "06:00"}}),
+                     Json::object({{"image", "B"}, {"start", "16:00"}}),
+                     Json::object({{"image", "C"}, {"start", "18:00"}}),
+                 })},
+            });
         }
         if (!names_json.contains("categories") || !names_json["categories"].is_object())
             names_json["categories"] = Json::object();

@@ -12,13 +12,13 @@
 
 ```text
 assets/
-├── names.json                              # 统一外置中文名与版本防呆配置（version: 2, assets_version: "v0.9.x"）
+├── names.json                              # 统一外置中文名、动态壁纸时间表与版本防呆配置（assets_version: "v0.10.x"）
 ├── icons/
 │   └── toggle.png                          # 控制面板浮动入口图标 & 系统托盘自定义图标 (RGBA PNG)
 │
 ├── characters/
 │   └── <大类ID>/                            # 如 nekopara，或任意新增的自制模型大类（如 custom）
-│       ├── names.json                      # 可选：该大类独立的局部名称配置
+│       ├── names.json                      # 可选：该大类独立的局部名称/时段配置
 │       ├── <角色分组ID>/                    # 多服装角色分组（如 chocola, vanilla）
 │       │   ├── audio/                      # 角色共享语音包（*.flac）
 │       │   └── <服装变体ID>/                # 如 casual, maid 等
@@ -35,10 +35,11 @@ assets/
 └── backgrounds/
     └── <大类ID>/                            # 如 nekopara，支持与任意角色跨大类混搭
         ├── *.bc7                           # 静态背景（支持 .bc7 与 .png）
-        └── dynamic/                        # 按现实系统时间自动切换的分时段动态背景
-            └── <动态背景组ID>/
-                ├── config.json             # 时段切分配置（HH:MM -> 对应 .bc7 / .png 文件名）
-                └── *.bc7
+        └── dynamic/                        # 按现实系统时间自动切换的分时段动态背景（切换时间统一在 names.json 配置）
+            └── <动态背景组ID>/              # 仅需放置时段图片（如 A.bc7 / B.bc7 / C.bc7），无需逐目录放 config.json
+                ├── A.bc7
+                ├── B.bc7
+                └── C.bc7
 ```
 
 ---
@@ -57,7 +58,15 @@ assets/
 ```json
 {
   "version": 2,
-  "assets_version": "v0.9.x",
+  "assets_version": "v0.10.x",
+  "dynamic_schedule": {
+    "transition_seconds": 1.8,
+    "phases": [
+      { "image": "A", "start": "06:00" },
+      { "image": "B", "start": "16:00" },
+      { "image": "C", "start": "18:00" }
+    ]
+  },
   "categories": {
     "nekopara": {
       "title": "nekopara",
@@ -110,21 +119,22 @@ assets/
 - `order`（可选整数，默认 `0`）：同一角色分组内的菜单排列顺序，数值越小越靠前。
 - `hidden`（可选布尔值，默认 `false`）：设为 `true` 时在侧边栏菜单中隐藏该变体。
 
-### 2.3 静态与动态背景配置
+### 2.3 静态与分时段动态背景配置
 
-1. **新增静态背景**：将 `.png` 图片放入 `assets/backgrounds/`，在 `assets/names.json` 的 `"backgrounds"` 中添加一行 `"文件名.png": "中文名称"`（或省略 `.png`），重启即生效。
-2. **新增分时段动态背景**（`backgrounds/dynamic/<组名>/config.json`）：
-   引擎每帧检查系统本地时间，跨入新时段时自动平滑淡入下一张背景图，并在 `assets/names.json` 的 `"dynamic_backgrounds"` 中配置中文名：
-   ```json
-   {
-     "transition_seconds": 1.8,
-     "phases": [
-       { "start": "06:00", "image": "morning.png" },
-       { "start": "16:30", "image": "sunset.png" },
-       { "start": "19:00", "image": "night.png" }
-     ]
-   }
-   ```
+1. **新增静态背景**：将 `.bc7` 或 `.png` 图片放入 `assets/backgrounds/<大类>/`，在 `assets/names.json` 对应大类的 `"backgrounds"` 中添加 `"文件名": "中文名称"`，重启即生效。
+2. **统一配置分时段动态背景切换时间**：
+   - 动态壁纸的时段切换时间统一提取在根级 `assets/names.json` 的 `"dynamic_schedule"` 字段中（无扩展名 `"image": "A"` 会自动优先匹配目录内的 `A.bc7`，无 `.bc7` 时回退 `A.png`），修改一处即可全局调整所有动态壁纸的早/傍晚/夜间切换时刻与淡入时长：
+     ```json
+     "dynamic_schedule": {
+       "transition_seconds": 1.8,
+       "phases": [
+         { "image": "A", "start": "06:00" },
+         { "image": "B", "start": "16:00" },
+         { "image": "C", "start": "18:00" }
+       ]
+     }
+     ```
+   - 新增动态背景组时，只需在 `backgrounds/<大类>/dynamic/<组名>/` 下放入 `A.bc7`、`B.bc7`、`C.bc7`（或 `.png`）并在 `"dynamic_backgrounds"` 中登记中文名，无需再在每个文件夹内重复创建 `config.json`（若某个大类或单个文件夹有特殊时段需求，仍支持在 `categories.<大类>.dynamic_schedule` 或单目录 `config.json` 局部覆盖）。
 
 ---
 

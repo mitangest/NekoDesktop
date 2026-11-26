@@ -4,6 +4,16 @@
 
 ---
 
+## [0.10.0] - 2026-11-26
+
+### 外置 `assets` 动态壁纸切换时间统一提取配置（`v0.10.0` / `v0.10.x`）
+- **集中管理分时段动态壁纸切换时刻（[catalog.cpp](src/application/catalog.cpp)、[docs/assets-guide.md](docs/assets-guide.md)）**：
+  - 将原先分散在全部 35 个动态壁纸子目录（`backgrounds/nekopara/dynamic/BG_*/config.json`）中的重复切换时间表提取合并至根级 `assets/names.json` 的统一 `"dynamic_schedule"` 配置项（同时支持按大类 `categories.<大类>.dynamic_schedule` 覆盖与单目录特例覆盖），并删除全部 35 份冗余 `config.json` 文件。
+  - 时段图片引用升级为免扩展名匹配（如 `"image": "A"` 自动优先加载 `A.bc7`，不存在时回退 `A.png`），后续修改全局早/傍晚/夜间切换时刻仅需编辑一处，新增动态壁纸目录也无需再创建 `config.json`。
+  - 因 `assets` 资源包结构升级，遵循双仓版本映射规范将主程序推进至 **`v0.10.0`**、外置资源包推进至 **`v0.10.x`**。
+
+---
+
 ## [0.9.4] - 2026-11-26
 
 ### 修复切换背景时仅刷新角色周围区域、需移动鼠标才更新全屏桌面的问题

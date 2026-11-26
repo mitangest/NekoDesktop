@@ -986,8 +986,8 @@ TEST_CASE("Catalog enforces v<major>.<minor>.x assets_version series and migrate
         .put('x');
     std::ofstream(root / "backgrounds" / "nekopara" / "BG_07A.bc7").put('x');
 
-    // 1. 版本系列不匹配或非 .x 格式（如 v0.8.x、v1.0.x、0.8.0、0.9.0）时拒绝加载并返回明确诊断
-    for (const char* bad_ver : {"v0.8.x", "v1.0.x", "0.8.0", "0.9.0"})
+    // 1. 版本系列不匹配或非 .x 格式（如 v0.9.x、v1.0.x、0.8.0、0.10.0）时拒绝加载并返回明确诊断
+    for (const char* bad_ver : {"v0.8.x", "v0.9.x", "v1.0.x", "0.8.0", "0.10.0"})
     {
         {
             std::ofstream f(root / "names.json");
@@ -997,7 +997,7 @@ TEST_CASE("Catalog enforces v<major>.<minor>.x assets_version series and migrate
         WallpaperController ctrl;
         REQUIRE_FALSE(ctrl.scan_assets(root));
         REQUIRE_FALSE(ctrl.catalog().version_error.empty());
-        REQUIRE(ctrl.catalog().version_error.find("v0.9.x") != std::string::npos);
+        REQUIRE(ctrl.catalog().version_error.find("v0.10.x") != std::string::npos);
     }
 
     // 2. v2 配置缺失 assets_version 时同样拒绝
@@ -1009,15 +1009,15 @@ TEST_CASE("Catalog enforces v<major>.<minor>.x assets_version series and migrate
         WallpaperController ctrl;
         REQUIRE_FALSE(ctrl.scan_assets(root));
         REQUIRE_FALSE(ctrl.catalog().version_error.empty());
-        REQUIRE(ctrl.catalog().version_error.find("v0.9.x") != std::string::npos);
+        REQUIRE(ctrl.catalog().version_error.find("v0.10.x") != std::string::npos);
     }
 
-    // 3. 版本匹配 v0.9.x 时正常加载，且兼容旧版不带大类前缀的查询
+    // 3. 版本匹配 v0.10.x 时正常加载，且兼容旧版不带大类前缀的查询
     {
         std::ofstream f(root / "names.json");
         f << R"({
   "version": 2,
-  "assets_version": "v0.9.x",
+  "assets_version": "v0.10.x",
   "categories": {
     "nekopara": {
       "title": "nekopara",
@@ -1033,7 +1033,7 @@ TEST_CASE("Catalog enforces v<major>.<minor>.x assets_version series and migrate
         REQUIRE(ctrl.scan_assets(root));
         const auto& cat = ctrl.catalog();
         REQUIRE(cat.version_error.empty());
-        REQUIRE(cat.assets_version == "v0.9.x");
+        REQUIRE(cat.assets_version == "v0.10.x");
         REQUIRE(cat.character_categories.size() == 1);
         REQUIRE(cat.character_categories[0].id == "nekopara");
         REQUIRE(cat.character_categories[0].title == "nekopara");
@@ -1051,17 +1051,109 @@ TEST_CASE("Catalog enforces v<major>.<minor>.x assets_version series and migrate
         REQUIRE(full_bg->display_name == "八景岛水族馆广场");
     }
 
-    // 4. 省略前导 v 的 "0.9.x" 形式同样兼容加载
+    // 4. 省略前导 v 的 "0.10.x" 形式同样兼容加载
     {
         std::ofstream f(root / "names.json");
-        f << R"({"version":2,"assets_version":"0.9.x","categories":{"nekopara":{"title":"nekopara"}}})";
+        f << R"({"version":2,"assets_version":"0.10.x","categories":{"nekopara":{"title":"nekopara"}}})";
     }
     {
         WallpaperController ctrl;
         REQUIRE(ctrl.scan_assets(root));
         REQUIRE(ctrl.catalog().version_error.empty());
-        REQUIRE(ctrl.catalog().assets_version == "0.9.x");
+        REQUIRE(ctrl.catalog().assets_version == "0.10.x");
     }
+
+    fs::remove_all(root);
+}
+
+TEST_CASE("Catalog applies unified dynamic_schedule across dynamic folders without per-folder config",
+          "[catalog][dynamic]")
+{
+    const auto root = fs::temp_directory_path() / "nekomote_unified_dyn_sched_test";
+    fs::remove_all(root);
+    fs::create_directories(root / "backgrounds" / "nekopara" / "dynamic" / "BG_01");
+    fs::create_directories(root / "backgrounds" / "nekopara" / "dynamic" / "BG_02");
+    fs::create_directories(root / "backgrounds" / "custom" / "dynamic" / "ROOM");
+
+    std::ofstream(root / "backgrounds" / "nekopara" / "dynamic" / "BG_01" / "A.bc7").put('x');
+    std::ofstream(root / "backgrounds" / "nekopara" / "dynamic" / "BG_01" / "B.bc7").put('x');
+    std::ofstream(root / "backgrounds" / "nekopara" / "dynamic" / "BG_01" / "C.bc7").put('x');
+
+    std::ofstream(root / "backgrounds" / "nekopara" / "dynamic" / "BG_02" / "A.png").put('x');
+    std::ofstream(root / "backgrounds" / "nekopara" / "dynamic" / "BG_02" / "B.png").put('x');
+    std::ofstream(root / "backgrounds" / "nekopara" / "dynamic" / "BG_02" / "C.png").put('x');
+
+    std::ofstream(root / "backgrounds" / "custom" / "dynamic" / "ROOM" / "day.png").put('x');
+    std::ofstream(root / "backgrounds" / "custom" / "dynamic" / "ROOM" / "night.png").put('x');
+
+    {
+        std::ofstream f(root / "names.json");
+        f << R"({
+  "version": 2,
+  "assets_version": "v0.10.x",
+  "dynamic_schedule": {
+    "transition_seconds": 2.4,
+    "phases": [
+      { "image": "A", "start": "05:30" },
+      { "image": "B", "start": "15:30" },
+      { "image": "C", "start": "19:00" }
+    ]
+  },
+  "categories": {
+    "nekopara": {
+      "title": "nekopara",
+      "dynamic_backgrounds": {
+        "BG_01": "La Soleil 初版正门",
+        "BG_02": "La Soleil 展柜客席"
+      }
+    },
+    "custom": {
+      "title": "自制场景",
+      "dynamic_schedule": {
+        "transition_seconds": 3.0,
+        "phases": [
+          { "image": "day", "start": "07:00" },
+          { "image": "night", "start": "20:00" }
+        ]
+      },
+      "dynamic_backgrounds": {
+        "ROOM": "自制昼夜书房"
+      }
+    }
+  }
+})";
+    }
+
+    const auto cat = AssetCatalog::scan(root);
+    REQUIRE(cat.version_error.empty());
+    REQUIRE(cat.backgrounds.size() == 3);
+
+    const auto* bg01 = cat.find_background("nekopara/BG_01");
+    REQUIRE(bg01 != nullptr);
+    REQUIRE(bg01->type == BackgroundType::Dynamic);
+    REQUIRE(bg01->display_name == "La Soleil 初版正门");
+    REQUIRE(bg01->transition_seconds == Catch::Approx(2.4f));
+    REQUIRE(bg01->phases.size() == 3);
+    REQUIRE(bg01->phases[0].start_minutes == 5 * 60 + 30);
+    REQUIRE(bg01->phases[1].start_minutes == 15 * 60 + 30);
+    REQUIRE(bg01->phases[2].start_minutes == 19 * 60);
+    REQUIRE(bg01->phases[0].image.filename() == "A.bc7");
+    REQUIRE(bg01->phase_index_at(6 * 60) == 0);
+    REQUIRE(bg01->phase_index_at(16 * 60) == 1);
+    REQUIRE(bg01->phase_index_at(21 * 60) == 2);
+
+    const auto* bg02 = cat.find_background("nekopara/BG_02");
+    REQUIRE(bg02 != nullptr);
+    REQUIRE(bg02->phases.size() == 3);
+    REQUIRE(bg02->phases[0].image.filename() == "A.png");
+
+    const auto* room = cat.find_background("custom/ROOM");
+    REQUIRE(room != nullptr);
+    REQUIRE(room->display_name == "自制昼夜书房");
+    REQUIRE(room->transition_seconds == Catch::Approx(3.0f));
+    REQUIRE(room->phases.size() == 2);
+    REQUIRE(room->phase_index_at(8 * 60) == 0);
+    REQUIRE(room->phase_index_at(21 * 60) == 1);
 
     fs::remove_all(root);
 }

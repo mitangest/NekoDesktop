@@ -122,9 +122,94 @@ std::unordered_map<std::string, std::string> load_zh_cn_dict(const fs::path& pat
     return dict;
 }
 
+struct DynamicPhaseSpec
+{
+    std::string image{};
+    int start_minutes{0};
+};
+
+struct DynamicScheduleConfig
+{
+    float transition_seconds{1.8f};
+    std::vector<DynamicPhaseSpec> phases{};
+};
+
+DynamicScheduleConfig default_dynamic_schedule()
+{
+    DynamicScheduleConfig cfg;
+    cfg.transition_seconds = 1.8f;
+    cfg.phases = {
+        {"A", parse_hhmm("06:00")},
+        {"B", parse_hhmm("16:00")},
+        {"C", parse_hhmm("18:00")},
+    };
+    return cfg;
+}
+
+bool parse_dynamic_schedule_object(const Json& j, DynamicScheduleConfig& out)
+{
+    if (!j.is_object())
+        return false;
+    DynamicScheduleConfig parsed;
+    if (j.contains("transition_seconds") && j["transition_seconds"].is_number())
+    {
+        const float ts = j["transition_seconds"].get<float>();
+        if (std::isfinite(ts) && ts >= 0.0f)
+            parsed.transition_seconds = ts;
+    }
+    if (!j.contains("phases") || !j["phases"].is_array())
+        return false;
+    for (const auto& phase : j["phases"])
+    {
+        if (!phase.is_object() || !phase.contains("image") || !phase["image"].is_string())
+            continue;
+        DynamicPhaseSpec spec;
+        spec.image = phase["image"].get<std::string>();
+        if (spec.image.empty())
+            continue;
+        if (phase.contains("start") && phase["start"].is_string())
+            spec.start_minutes = parse_hhmm(phase["start"].get<std::string>());
+        parsed.phases.push_back(std::move(spec));
+    }
+    if (parsed.phases.empty())
+        return false;
+    out = std::move(parsed);
+    return true;
+}
+
+fs::path resolve_dynamic_phase_image(const fs::path& group_dir, const std::string& spec)
+{
+    if (spec.empty())
+        return {};
+    const fs::path rel(spec);
+    if (rel.has_extension())
+    {
+        const fs::path direct = group_dir / rel;
+        if (fs::exists(direct))
+            return direct;
+        const std::string stem = rel.stem().string();
+        for (const char* ext : {".bc7", ".png", ".BC7", ".PNG"})
+        {
+            const fs::path cand = group_dir / (stem + ext);
+            if (fs::exists(cand))
+                return cand;
+        }
+        return {};
+    }
+    for (const char* ext : {".bc7", ".png", ".BC7", ".PNG"})
+    {
+        const fs::path cand = group_dir / (spec + ext);
+        if (fs::exists(cand))
+            return cand;
+    }
+    return {};
+}
+
 struct CategoryNamesConfig
 {
     std::string title{};
+    bool has_dynamic_schedule{false};
+    DynamicScheduleConfig dynamic_schedule{};
     std::unordered_map<std::string, std::string> character_groups;
     std::unordered_map<std::string, std::string> characters;
     std::unordered_map<std::string, std::string> backgrounds;
@@ -140,6 +225,16 @@ void parse_category_names_object(const Json& j, CategoryNamesConfig& cat, bool o
         std::string t = parse_zh_cn_name(*it);
         if (!t.empty() && (overwrite || cat.title.empty()))
             cat.title = std::move(t);
+    }
+    if (auto it = j.find("dynamic_schedule");
+        it != j.end() && (overwrite || !cat.has_dynamic_schedule))
+    {
+        DynamicScheduleConfig sched;
+        if (parse_dynamic_schedule_object(*it, sched))
+        {
+            cat.dynamic_schedule = std::move(sched);
+            cat.has_dynamic_schedule = true;
+        }
     }
     if (auto it = j.find("character_groups"); it != j.end())
         parse_name_map(*it, cat.character_groups, overwrite);
@@ -638,22 +733,42 @@ AssetCatalog AssetCatalog::scan(const fs::path& assets_dir)
             return;
 
         const auto legacy_dyn_names = load_zh_cn_dict(dynamic_dir / "background.json");
+        const DynamicScheduleConfig fallback_sched = default_dynamic_schedule();
+        const DynamicScheduleConfig* scope_sched = &fallback_sched;
+        if (unified.root.has_dynamic_schedule)
+            scope_sched = &unified.root.dynamic_schedule;
+        if (!cat_id.empty())
+        {
+            if (auto cit = unified.categories.find(cat_id);
+                cit != unified.categories.end() && cit->second.has_dynamic_schedule)
+            {
+                scope_sched = &cit->second.dynamic_schedule;
+            }
+        }
+
         for (const auto& group_entry : fs::directory_iterator(dynamic_dir))
         {
             if (!group_entry.is_directory())
                 continue;
             const fs::path group_dir = group_entry.path();
             const std::string group_id = group_dir.filename().string();
+
+            // 优先使用统一外置的 dynamic_schedule（根级或大类级），同时向下兼容单目录局部 config.json 特例覆盖。
+            DynamicScheduleConfig local_sched;
+            const DynamicScheduleConfig* active_sched = scope_sched;
             Json cj;
-            if (!read_json_file(group_dir / "config.json", cj) || !cj.is_object())
-                continue;
-            if (!cj.contains("phases") || !cj["phases"].is_array())
-                continue;
+            if (read_json_file(group_dir / "config.json", cj))
+            {
+                if (!parse_dynamic_schedule_object(cj, local_sched))
+                    continue;
+                active_sched = &local_sched;
+            }
 
             BackgroundEntry bg;
             bg.name = cat_id.empty() ? group_id : (cat_id + "/" + group_id);
             bg.category_id = cat_id;
             bg.type = BackgroundType::Dynamic;
+            bg.transition_seconds = active_sched->transition_seconds;
 
             if (!cat_id.empty())
             {
@@ -682,28 +797,21 @@ AssetCatalog AssetCatalog::scan(const fs::path& assets_dir)
                     bg.display_name = group_id;
             }
 
-            if (cj.contains("transition_seconds") && cj["transition_seconds"].is_number())
-                bg.transition_seconds = cj["transition_seconds"].get<float>();
-
-            for (const auto& phase : cj["phases"])
+            bool all_phases_present = !active_sched->phases.empty();
+            for (const auto& phase : active_sched->phases)
             {
-                if (!phase.contains("image") || !phase["image"].is_string())
-                    continue;
-                fs::path img_path = group_dir / phase["image"].get<std::string>();
-                if (!fs::exists(img_path) && img_path.extension() == ".png")
+                fs::path img_path = resolve_dynamic_phase_image(group_dir, phase.image);
+                if (img_path.empty())
                 {
-                    fs::path bc7_alt = img_path;
-                    bc7_alt.replace_extension(".bc7");
-                    if (fs::exists(bc7_alt))
-                        img_path = std::move(bc7_alt);
+                    all_phases_present = false;
+                    break;
                 }
                 BackgroundPhase bp;
                 bp.image = std::move(img_path);
-                if (phase.contains("start") && phase["start"].is_string())
-                    bp.start_minutes = parse_hhmm(phase["start"].get<std::string>());
+                bp.start_minutes = phase.start_minutes;
                 bg.phases.push_back(std::move(bp));
             }
-            if (bg.phases.empty())
+            if (!all_phases_present || bg.phases.empty())
                 continue;
             std::sort(bg.phases.begin(), bg.phases.end(),
                       [](const auto& a, const auto& b) { return a.start_minutes < b.start_minutes; });
