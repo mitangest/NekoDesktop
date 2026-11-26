@@ -2873,7 +2873,7 @@ void Host::Impl::initialize_wallpaper()
     {
         if (options_.frames == 0)
         {
-            // 正式运行模式下严格校验外置 assets 声明的资源版本号必须与当前 exe 版本一致，防止错配旧版或异版资源包。
+            // 正式运行模式下严格校验外置 assets 声明的资源版本号必须与当前主程序前两段版本（v<主>.<次>.x）一致，防止错配旧版或异版资源包。
             const std::filesystem::path names_file =
                 std::filesystem::path(utf8_to_wide(options_.assets)) / L"names.json";
             std::ifstream nf(names_file, std::ios::binary);
@@ -2883,13 +2883,28 @@ void Host::Impl::initialize_wallpaper()
                 raw_names.assign((std::istreambuf_iterator<char>(nf)),
                                  std::istreambuf_iterator<char>());
             }
-            const std::string expected_ver = nekomote_version();
+            const std::string eng_ver = nekomote_version();
+            std::string stripped = eng_ver;
+            if (!stripped.empty() && (stripped[0] == 'v' || stripped[0] == 'V'))
+                stripped.erase(0, 1);
+            std::string expected_assets_ver = "v" + stripped;
+            const auto d1 = stripped.find('.');
+            if (d1 != std::string::npos)
+            {
+                const auto d2 = stripped.find('.', d1 + 1);
+                if (d2 != std::string::npos)
+                    expected_assets_ver = "v" + stripped.substr(0, d2) + ".x";
+            }
+            const std::string disp_eng =
+                (!eng_ver.empty() && (eng_ver[0] == 'v' || eng_ver[0] == 'V'))
+                    ? eng_ver
+                    : ("v" + eng_ver);
             const std::string ver_needle = "\"assets_version\"";
             if (raw_names.find(ver_needle) == std::string::npos)
             {
                 throw std::runtime_error(
                     std::string("检测到未标记版本号的旧版 assets 资源目录，当前程序版本为 ") +
-                    expected_ver + "，请使用兼容的 0.9.0 系列版本 assets 资源包！");
+                    disp_eng + "，请使用兼容的 " + expected_assets_ver + " 版本 assets 资源包！");
             }
         }
         check(nekomote_wallpaper_set_assets_dir(wallpaper_, options_.assets.c_str()),

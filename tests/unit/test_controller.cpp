@@ -950,9 +950,33 @@ TEST_CASE("Catalog loads unified external assets/names.json with BOM tolerance a
     fs::remove_all(root);
 }
 
-TEST_CASE("Catalog enforces assets_version 0.9.0 and migrates legacy panel names into categories",
+TEST_CASE("Catalog enforces v<major>.<minor>.x assets_version series and migrates legacy panel names",
           "[catalog][version]")
 {
+    // 0. 规范化版本匹配规则校验：主程序前两段对应 v<主>.<次>.x 资源包，末段为任意小改动/修复号
+    REQUIRE(nekomote::application::is_compatible_assets_version_for("0.9.3", "v0.9.x"));
+    REQUIRE(nekomote::application::is_compatible_assets_version_for("v0.9.3", "v0.9.x"));
+    REQUIRE(nekomote::application::is_compatible_assets_version_for("v0.9.55", "v0.9.x"));
+    REQUIRE(nekomote::application::is_compatible_assets_version_for("v0.9.999", "v0.9.x"));
+    REQUIRE(nekomote::application::is_compatible_assets_version_for("0.9.999", "0.9.x"));
+    REQUIRE(nekomote::application::is_compatible_assets_version_for("v1.0.0", "v1.0.x"));
+    REQUIRE(nekomote::application::is_compatible_assets_version_for("1.0.11", "v1.0.x"));
+    REQUIRE(nekomote::application::is_compatible_assets_version_for("v1.2.0", "v1.2.x"));
+    REQUIRE(nekomote::application::is_compatible_assets_version_for("1.2.8", "v1.2.x"));
+
+    REQUIRE_FALSE(nekomote::application::is_compatible_assets_version_for("0.9.3", "v1.0.x"));
+    REQUIRE_FALSE(nekomote::application::is_compatible_assets_version_for("1.0.0", "v0.9.x"));
+    REQUIRE_FALSE(nekomote::application::is_compatible_assets_version_for("0.9.3", "v0.8.x"));
+    REQUIRE_FALSE(nekomote::application::is_compatible_assets_version_for("0.9.3", "0.9.0"));
+    REQUIRE_FALSE(nekomote::application::is_compatible_assets_version_for("0.9.3", "0.8.0"));
+    REQUIRE_FALSE(nekomote::application::is_compatible_assets_version_for("0.9.3", "v0.9"));
+    REQUIRE_FALSE(nekomote::application::is_compatible_assets_version_for("0.9.3", "v0.9.xx"));
+    REQUIRE_FALSE(nekomote::application::is_compatible_assets_version_for("", "v0.9.x"));
+
+    REQUIRE(nekomote::application::expected_assets_version_for("0.9.999") == "v0.9.x");
+    REQUIRE(nekomote::application::expected_assets_version_for("v1.0.11") == "v1.0.x");
+    REQUIRE(nekomote::application::expected_assets_version_for("1.2.0") == "v1.2.x");
+
     const auto root = fs::temp_directory_path() / "nekomote_cat_version_test";
     fs::remove_all(root);
     fs::create_directories(root / "characters" / "nekopara" / "vanilla" / "pajama");
@@ -962,15 +986,18 @@ TEST_CASE("Catalog enforces assets_version 0.9.0 and migrates legacy panel names
         .put('x');
     std::ofstream(root / "backgrounds" / "nekopara" / "BG_07A.bc7").put('x');
 
-    // 1. 版本不匹配时（例如 0.8.0 vs 0.9.0）拒绝加载并返回明确诊断
+    // 1. 版本系列不匹配或非 .x 格式（如 v0.8.x、v1.0.x、0.8.0、0.9.0）时拒绝加载并返回明确诊断
+    for (const char* bad_ver : {"v0.8.x", "v1.0.x", "0.8.0", "0.9.0"})
     {
-        std::ofstream f(root / "names.json");
-        f << R"({"version":2,"assets_version":"0.8.0","categories":{"nekopara":{"title":"nekopara"}}})";
-    }
-    {
+        {
+            std::ofstream f(root / "names.json");
+            f << R"({"version":2,"assets_version":")" << bad_ver
+              << R"(","categories":{"nekopara":{"title":"nekopara"}}})";
+        }
         WallpaperController ctrl;
         REQUIRE_FALSE(ctrl.scan_assets(root));
         REQUIRE_FALSE(ctrl.catalog().version_error.empty());
+        REQUIRE(ctrl.catalog().version_error.find("v0.9.x") != std::string::npos);
     }
 
     // 2. v2 配置缺失 assets_version 时同样拒绝
@@ -982,14 +1009,15 @@ TEST_CASE("Catalog enforces assets_version 0.9.0 and migrates legacy panel names
         WallpaperController ctrl;
         REQUIRE_FALSE(ctrl.scan_assets(root));
         REQUIRE_FALSE(ctrl.catalog().version_error.empty());
+        REQUIRE(ctrl.catalog().version_error.find("v0.9.x") != std::string::npos);
     }
 
-    // 3. 版本匹配 0.9.0 时正常加载，且兼容旧版不带大类前缀的查询
+    // 3. 版本匹配 v0.9.x 时正常加载，且兼容旧版不带大类前缀的查询
     {
         std::ofstream f(root / "names.json");
         f << R"({
   "version": 2,
-  "assets_version": "0.9.0",
+  "assets_version": "v0.9.x",
   "categories": {
     "nekopara": {
       "title": "nekopara",
@@ -1005,7 +1033,7 @@ TEST_CASE("Catalog enforces assets_version 0.9.0 and migrates legacy panel names
         REQUIRE(ctrl.scan_assets(root));
         const auto& cat = ctrl.catalog();
         REQUIRE(cat.version_error.empty());
-        REQUIRE(cat.assets_version == "0.9.0");
+        REQUIRE(cat.assets_version == "v0.9.x");
         REQUIRE(cat.character_categories.size() == 1);
         REQUIRE(cat.character_categories[0].id == "nekopara");
         REQUIRE(cat.character_categories[0].title == "nekopara");
@@ -1023,18 +1051,16 @@ TEST_CASE("Catalog enforces assets_version 0.9.0 and migrates legacy panel names
         REQUIRE(full_bg->display_name == "八景岛水族馆广场");
     }
 
-    // 4. 小版本补丁号（0.9.01 / 0.9.02）同样兼容加载
-    for (const char* patch_ver : {"0.9.01", "0.9.02"})
+    // 4. 省略前导 v 的 "0.9.x" 形式同样兼容加载
     {
-        {
-            std::ofstream f(root / "names.json");
-            f << R"({"version":2,"assets_version":")" << patch_ver
-              << R"(","categories":{"nekopara":{"title":"nekopara"}}})";
-        }
+        std::ofstream f(root / "names.json");
+        f << R"({"version":2,"assets_version":"0.9.x","categories":{"nekopara":{"title":"nekopara"}}})";
+    }
+    {
         WallpaperController ctrl;
         REQUIRE(ctrl.scan_assets(root));
         REQUIRE(ctrl.catalog().version_error.empty());
-        REQUIRE(ctrl.catalog().assets_version == patch_ver);
+        REQUIRE(ctrl.catalog().assets_version == "0.9.x");
     }
 
     fs::remove_all(root);

@@ -12,7 +12,7 @@
 
 ```text
 assets/
-├── names.json                              # 统一外置中文名与版本防呆配置（version: 2, assets_version: "0.9.0"）
+├── names.json                              # 统一外置中文名与版本防呆配置（version: 2, assets_version: "v0.9.x"）
 ├── icons/
 │   └── toggle.png                          # 控制面板浮动入口图标 & 系统托盘自定义图标 (RGBA PNG)
 │
@@ -45,14 +45,19 @@ assets/
 
 ## 2. 元数据与中文名称配置规范
 
-### 2.1 统一外置中文名称配置文件 `assets/names.json`（v2 大类架构）
+### 2.1 统一外置中文名称配置文件 `assets/names.json` 与双仓版本号规范
 
-全部大类标题、角色分组标题、角色变体名、静态背景名与动态背景名集中配置于 `assets/names.json`，并通过 `assets_version` 与当前 `NekoMote.exe` 版本（`0.9.0`）严格绑定：
+- **主程序与外置 `assets` 版本映射规范**：
+  - 主程序版本号采用三段式 `v<主版本>.<次版本>.<修订号>`：前两段 `<主版本>.<次版本>` 对应外置 `assets` 资源包结构版本，最后一段 `<修订号>` 属于程序小改动或错误修复；
+  - 外置 `assets` 版本号统一采用 `v<主版本>.<次版本>.x` 形式（如 `v0.9.x`、`v1.0.x`、`v1.2.x`）；
+  - 例如：主程序 `v0.9.3`、`v0.9.55`、`v0.9.999` 均无缝使用 `v0.9.x` 的 `assets` 资源包；主程序 `v1.0.0`、`v1.0.11` 均使用 `v1.0.x` 的 `assets` 资源包；跨主/次版本则启动拦截告警，防止资源错配。
+
+全部大类标题、角色分组标题、角色变体名、静态背景名与动态背景名集中配置于 `assets/names.json`，并通过 `assets_version` 与主程序前两段版本绑定：
 
 ```json
 {
   "version": 2,
-  "assets_version": "0.9.0",
+  "assets_version": "v0.9.x",
   "categories": {
     "nekopara": {
       "title": "nekopara",

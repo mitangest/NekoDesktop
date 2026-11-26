@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -8,14 +9,97 @@
 namespace nekomote::application
 {
 
-inline constexpr const char* kEngineVersion = "0.9.02";
-inline constexpr const char* kCompatibleAssetsVersion = "0.9.0";
+inline constexpr const char* kEngineVersion = "0.9.3";
+inline constexpr const char* kEngineDisplayVersion = "v0.9.3";
+inline constexpr const char* kCompatibleAssetsVersion = "v0.9.x";
 
-inline constexpr bool is_compatible_assets_version(std::string_view ver) noexcept
+struct VersionSeries
 {
-    return ver == kCompatibleAssetsVersion || ver == kEngineVersion ||
-           (ver.size() > 4 && ver.starts_with("0.9."));
+    std::uint32_t major{0};
+    std::uint32_t minor{0};
+    bool valid{false};
+};
+
+namespace detail
+{
+inline constexpr bool parse_uint_part(std::string_view s, std::size_t& pos,
+                                      std::uint32_t& out) noexcept
+{
+    if (pos >= s.size() || s[pos] < '0' || s[pos] > '9')
+        return false;
+    std::uint64_t val = 0;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9')
+    {
+        val = val * 10U + static_cast<std::uint64_t>(s[pos] - '0');
+        if (val > 0xFFFFFFFFULL)
+            return false;
+        ++pos;
+    }
+    out = static_cast<std::uint32_t>(val);
+    return true;
 }
+} // namespace detail
+
+// 解析主程序版本号（形如 "0.9.3"、"v0.9.55"、"v0.9.999"、"v1.0.11"）：前两段对应资源版本系列，第三段为修订/修复号。
+inline constexpr VersionSeries parse_engine_version_series(std::string_view ver) noexcept
+{
+    if (!ver.empty() && (ver[0] == 'v' || ver[0] == 'V'))
+        ver.remove_prefix(1);
+    std::size_t pos = 0;
+    std::uint32_t major = 0;
+    std::uint32_t minor = 0;
+    std::uint32_t patch = 0;
+    if (!detail::parse_uint_part(ver, pos, major) || pos >= ver.size() || ver[pos] != '.')
+        return {};
+    ++pos;
+    if (!detail::parse_uint_part(ver, pos, minor) || pos >= ver.size() || ver[pos] != '.')
+        return {};
+    ++pos;
+    if (!detail::parse_uint_part(ver, pos, patch) || pos != ver.size())
+        return {};
+    return {major, minor, true};
+}
+
+// 解析外置 assets 资源版本号（规范形式为 "v0.9.x"、"v1.0.x"、"v1.2.x"，亦兼容省略前导 'v' 的 "0.9.x"）。
+inline constexpr VersionSeries parse_assets_version_series(std::string_view ver) noexcept
+{
+    if (!ver.empty() && (ver[0] == 'v' || ver[0] == 'V'))
+        ver.remove_prefix(1);
+    std::size_t pos = 0;
+    std::uint32_t major = 0;
+    std::uint32_t minor = 0;
+    if (!detail::parse_uint_part(ver, pos, major) || pos >= ver.size() || ver[pos] != '.')
+        return {};
+    ++pos;
+    if (!detail::parse_uint_part(ver, pos, minor) || pos + 2 != ver.size() || ver[pos] != '.' ||
+        (ver[pos + 1] != 'x' && ver[pos + 1] != 'X'))
+        return {};
+    return {major, minor, true};
+}
+
+inline constexpr bool is_compatible_assets_version_for(std::string_view engine_ver,
+                                                       std::string_view assets_ver) noexcept
+{
+    const auto eng = parse_engine_version_series(engine_ver);
+    const auto ast = parse_assets_version_series(assets_ver);
+    return eng.valid && ast.valid && eng.major == ast.major && eng.minor == ast.minor;
+}
+
+inline constexpr bool is_compatible_assets_version(std::string_view assets_ver) noexcept
+{
+    return is_compatible_assets_version_for(kEngineVersion, assets_ver);
+}
+
+inline std::string expected_assets_version_for(std::string_view engine_ver)
+{
+    const auto eng = parse_engine_version_series(engine_ver);
+    if (!eng.valid)
+        return kCompatibleAssetsVersion;
+    return "v" + std::to_string(eng.major) + "." + std::to_string(eng.minor) + ".x";
+}
+
+static_assert(is_compatible_assets_version_for(kEngineVersion, kCompatibleAssetsVersion),
+              "kEngineVersion and kCompatibleAssetsVersion must share the same major.minor series");
 
 struct CharacterEntry
 {

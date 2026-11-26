@@ -310,16 +310,19 @@ AssetCatalog AssetCatalog::scan(const fs::path& assets_dir)
         if (!is_compatible_assets_version(unified.assets_version))
         {
             catalog.version_error = std::string("资源包版本不匹配：当前程序版本为 ") +
-                                    kEngineVersion + "，检测到 assets 版本为 " +
+                                    kEngineDisplayVersion + "，检测到 assets 版本为 " +
                                     unified.assets_version + "，请下载或使用兼容的 " +
-                                    kCompatibleAssetsVersion + " 系列版本 assets 资源包。";
+                                    expected_assets_version_for(kEngineVersion) +
+                                    " 版本 assets 资源包。";
             return catalog;
         }
     }
     else if (unified.has_names_file && unified.schema_version >= 2)
     {
-        catalog.version_error = std::string("资源包配置缺少 assets_version 字段，当前程序要求兼容的 ") +
-                                kCompatibleAssetsVersion + " 系列版本 assets 资源包。";
+        catalog.version_error = std::string("资源包配置缺少 assets_version 字段，当前程序（") +
+                                kEngineDisplayVersion + "）要求兼容的 " +
+                                expected_assets_version_for(kEngineVersion) +
+                                " 版本 assets 资源包。";
         return catalog;
     }
 
