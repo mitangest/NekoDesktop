@@ -1,11 +1,11 @@
 #include <winver.h>
 
-1 24 "nekomote_win32.manifest"
-101 ICON "nekomote_win32.ico"
+1 24 "nekodesktop.manifest"
+101 ICON "nekodesktop.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,10,0,0
-PRODUCTVERSION 0,10,0,0
+FILEVERSION 0,10,1,0
+PRODUCTVERSION 0,10,1,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0x0L
 FILEOS VOS_NT_WINDOWS32
@@ -18,11 +18,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "mitang\0"
             VALUE "FileDescription", "NekoDesktop Live Wallpaper\0"
-            VALUE "FileVersion", "0.10.0\0"
+            VALUE "FileVersion", "0.10.1\0"
             VALUE "InternalName", "NekoDesktop\0"
-            VALUE "OriginalFilename", "NekoMote.exe\0"
+            VALUE "OriginalFilename", "NekoDesktop.exe\0"
             VALUE "ProductName", "NekoDesktop\0"
-            VALUE "ProductVersion", "0.10.0\0"
+            VALUE "ProductVersion", "0.10.1\0"
         END
     END
     BLOCK "VarFileInfo"

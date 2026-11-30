@@ -6,10 +6,10 @@ add_executable(nekomote_win32 WIN32
     options.cpp
     debug_log.cpp
     dcomp_vk_presenter.cpp
-    nekomote_win32.rc)
+    nekodesktop.rc)
 
 set_target_properties(nekomote_win32 PROPERTIES
-    OUTPUT_NAME "NekoMote")
+    OUTPUT_NAME "NekoDesktop")
 
 target_link_libraries(nekomote_win32
     PRIVATE
@@ -26,7 +26,7 @@ target_link_libraries(nekomote_win32
 
 if(MINGW)
     # 保持标准 main() 入口并静态链接全部 MinGW 运行时（含 libgcc / libstdc++ / libmcfgthread），
-    # Release 构建自动剥离符号表，一键产出 ~2.75 MB 纯净单文件 NekoMote.exe。
+    # Release 构建自动剥离符号表，一键产出纯净单文件 NekoDesktop.exe。
     target_link_options(nekomote_win32 PRIVATE
         -Wl,-e,mainCRTStartup
         -static

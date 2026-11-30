@@ -38,9 +38,11 @@ add_library(nekomote_stb STATIC stb.cpp)
 target_link_libraries(nekomote_stb PUBLIC nekomote_stb_headers)
 target_link_libraries(nekomote_asset_io PRIVATE nekomote_stb nekomote_bc7decomp_vendored)
 
-# FreeMote import and WAVE/FLAC conversion are offline facilities. Playback
+# FreeMote import and WAVE/FLAC/BC7 conversion are offline facilities. Playback
 # links asset_io only; source-format parsing and encode calls stay offline.
-add_library(nekomote_importer STATIC import_emote.cpp audio_import.cpp asset_bundle.cpp bc7_encode.cpp)
-add_library(nekomote::importer ALIAS nekomote_importer)
-target_link_libraries(nekomote_importer PUBLIC nekomote::asset_io
-    PRIVATE nlohmann_json::nlohmann_json ZLIB::ZLIB ${NEKOMOTE_FLAC_TARGET} nekomote_bc7enc_vendored)
+if(NEKOMOTE_BUILD_TOOLS OR NEKOMOTE_BUILD_TESTS)
+    add_library(nekomote_importer STATIC import_emote.cpp audio_import.cpp asset_bundle.cpp bc7_encode.cpp)
+    add_library(nekomote::importer ALIAS nekomote_importer)
+    target_link_libraries(nekomote_importer PUBLIC nekomote::asset_io
+        PRIVATE nlohmann_json::nlohmann_json ZLIB::ZLIB ${NEKOMOTE_FLAC_TARGET} nekomote_bc7enc_vendored)
+endif()

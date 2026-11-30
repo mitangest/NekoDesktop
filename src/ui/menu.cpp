@@ -26,7 +26,7 @@ constexpr int kBackgroundDrawerIndex = 1;
 constexpr int kSettingsDrawerIndex = 2;
 
 constexpr const char* kPanelHeaderTitle = "NekoDesktop";
-constexpr const char* kPanelFooterLabel = "NekoDesktop v0.10.0 · mitang";
+constexpr const char* kPanelFooterLabel = "NekoDesktop v0.10.1 · mitang";
 
 // 固定简体中文界面文案。
 constexpr const char* kCharacterDrawer = "角色选择";

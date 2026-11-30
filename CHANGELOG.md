@@ -1,6 +1,19 @@
 # 更新日志 (CHANGELOG)
 
-本文档记录 **NekoDesktop** 个人定制版的关键版本演进、架构升级与稳定性修复历史，便于后续迭代维护时回溯设计决策。
+本文档记录 **NekoDesktop** 的关键版本演进、架构升级与稳定性修复历史，便于后续迭代维护时回溯设计决策。
+
+---
+
+## [0.10.1] - 2026-11-30
+
+### 规范开源代码框架、统一主程序名称为 `NekoDesktop.exe` 并完善公开文档
+- **主程序输出与 Win32 宿主标识统一为 `NekoDesktop`（[adapters/win32/CMakeLists.txt](adapters/win32/CMakeLists.txt)、[nekodesktop.rc](adapters/win32/nekodesktop.rc)、[host.cpp](adapters/win32/host.cpp)、[debug_log.cpp](adapters/win32/debug_log.cpp)）**：
+  - 将 Win32 壁纸主程序编译产物与版本资源 `OriginalFilename` 统一为 **`NekoDesktop.exe`**，同步重命名资源清单（`nekodesktop.rc` / `nekodesktop.manifest` / `nekodesktop.ico`）、桌面宿主窗口类名、单实例互斥锁（`Local\NekoDesktopSingleInstance`）、命令行 `--help` 用法及调试日志前缀（`nekodesktop_YYYYMMDD_HHMMSS.log`，同时向下兼容清理旧日志）。
+- **规范化顶层构建脚本与离线工具目录框架（[CMakeLists.txt](CMakeLists.txt)、[src/asset_io/CMakeLists.txt](src/asset_io/CMakeLists.txt)、[tools/README.md](tools/README.md)）**：
+  - 按核心引擎层、平台宿主层、离线资源工具与测试套件重构顶层 `CMakeLists.txt` 分区结构，将全部离线转换可执行文件与 `nekomote_importer` 静态库严格纳入 `NEKOMOTE_BUILD_TOOLS` / `NEKOMOTE_BUILD_TESTS` 门控，使 `win32-release` 预设纯净仅编译 `NekoDesktop.exe`，并新增 `tools/README.md` 索引说明。
+- **公开仓库文档重构与版本推进至 `v0.10.1`（[README.md](README.md)、[docs/](docs/)、[catalog.hpp](include/nekomote/application/catalog.hpp)）**：
+  - 编写面向公开仓库（`https://github.com/mitangest/NekoDesktop.git` 与 `https://github.com/mitangest/NekoDesktop-Assets.git`）的全新 `README.md` 与 `docs/` 文档集，补充项目背景、对上游思路原作者 `Chocola-X` 的致谢以及现代新硬件要求说明。
+  - 主程序版本号推进至 **`v0.10.1`**，继续无缝兼容 **`v0.10.x`** 外置 `assets` 资源包。
 
 ---
 

@@ -19,7 +19,7 @@ namespace
 // {6FE69556-704A-47A0-8F24-C28D936FDA47} GUID_CONSOLE_DISPLAY_STATE
 constexpr GUID kGuidConsoleDisplayState = {
     0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
-constexpr wchar_t kMonitorWindowClass[] = L"NekoMoteSessionMonitorWindow";
+constexpr wchar_t kMonitorWindowClass[] = L"NekoDesktopSessionMonitorWindow";
 } // namespace
 
 struct Monitor::Impl

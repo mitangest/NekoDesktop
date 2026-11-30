@@ -1,7 +1,7 @@
 /**
  * @file abi.h
- * @brief C ABI for NekoMote session engine and render backend.
- * @version 0.10.0
+ * @brief C ABI for NekoDesktop session engine and render backend.
+ * @version 0.10.1
  * @since P8
  *
  * Design rules (AGENTS.md §4):

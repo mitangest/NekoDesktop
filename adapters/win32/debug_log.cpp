@@ -141,8 +141,9 @@ void DebugLogManager::prune_old_logs(const std::filesystem::path& log_dir) noexc
         if (ec || !entry.is_regular_file(ec))
             continue;
         const std::string name = entry.path().filename().string();
-        if (name.rfind("nekomote_", 0) == 0 && name.size() > 4 &&
-            name.compare(name.size() - 4, 4, ".log") == 0)
+        const bool match_prefix =
+            name.rfind("nekodesktop_", 0) == 0 || name.rfind("nekomote_", 0) == 0;
+        if (match_prefix && name.size() > 4 && name.compare(name.size() - 4, 4, ".log") == 0)
         {
             files.push_back(entry.path());
         }
@@ -303,14 +304,14 @@ bool DebugLogManager::set_enabled(bool enable, const std::filesystem::path& log_
         prune_old_logs(log_dir);
 
         const std::string stamp = format_filename_timestamp();
-        std::filesystem::path file_path = log_dir / ("nekomote_" + stamp + ".log");
+        std::filesystem::path file_path = log_dir / ("nekodesktop_" + stamp + ".log");
         HANDLE fh = invalid_win_handle();
         for (int suffix = 0; suffix < 32; ++suffix)
         {
             if (suffix > 0)
             {
                 file_path =
-                    log_dir / ("nekomote_" + stamp + "_" + std::to_string(suffix) + ".log");
+                    log_dir / ("nekodesktop_" + stamp + "_" + std::to_string(suffix) + ".log");
             }
             fh = ::CreateFileW(file_path.c_str(), GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,

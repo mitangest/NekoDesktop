@@ -63,10 +63,10 @@ namespace
 using Clock = std::chrono::steady_clock;
 std::atomic<bool> g_stop_requested{false};
 
-constexpr wchar_t kRenderWindowClass[] = L"NekoMoteWin32WallpaperWindow";
-constexpr wchar_t kControlWindowClass[] = L"NekoMoteWin32ControlWindow";
-constexpr wchar_t kInputShieldClass[] = L"NekoMoteWin32InputShieldWindow";
-constexpr wchar_t kSingleInstanceMutex[] = L"Local\\NekoMoteWin32SingleInstance";
+constexpr wchar_t kRenderWindowClass[] = L"NekoDesktopWallpaperWindow";
+constexpr wchar_t kControlWindowClass[] = L"NekoDesktopControlWindow";
+constexpr wchar_t kInputShieldClass[] = L"NekoDesktopInputShieldWindow";
+constexpr wchar_t kSingleInstanceMutex[] = L"Local\\NekoDesktopSingleInstance";
 constexpr UINT kTrayCallbackMessage = WM_APP + 0x42;
 constexpr UINT kOpenPanelMessage = WM_APP + 0x43;
 constexpr UINT kTrayIconId = 1;
@@ -1034,7 +1034,7 @@ class InputShieldWorker
         // 优先创建零 GDI 重定向表面的 DirectComposition 1/255 Alpha 拦截窗，彻底消除传统 WS_EX_LAYERED GDI 精灵锁争用。
         hwnd = ::CreateWindowExW(
             static_cast<DWORD>(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE),
-            kInputShieldClass, L"NekoMoteInputShield", WS_POPUP, init_pt.x, init_pt.y, kShieldSize,
+            kInputShieldClass, L"NekoDesktopInputShield", WS_POPUP, init_pt.x, init_pt.y, kShieldSize,
             kShieldSize, nullptr, nullptr, wc.hInstance, this);
         bool dcomp_ready = false;
         if (hwnd)
@@ -1128,7 +1128,7 @@ class InputShieldWorker
         if (!hwnd)
         {
             hwnd = ::CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                                     kInputShieldClass, L"NekoMoteInputShield", WS_POPUP, init_pt.x,
+                                     kInputShieldClass, L"NekoDesktopInputShield", WS_POPUP, init_pt.x,
                                      init_pt.y, kShieldSize, kShieldSize, nullptr, nullptr,
                                      wc.hInstance, this);
             if (hwnd)
@@ -2186,9 +2186,9 @@ bool Host::Impl::acquire_single_instance()
     {
         ::CloseHandle(instance_mutex_);
         instance_mutex_ = nullptr;
-        if (HWND existing = ::FindWindowW(kControlWindowClass, L"NekoMoteControl"))
+        if (HWND existing = ::FindWindowW(kControlWindowClass, L"NekoDesktopControl"))
             (void)::PostMessageW(existing, kOpenPanelMessage, 0, 0);
-        std::fputs("[win32] another NekoMote wallpaper instance is already running; "
+        std::fputs("[win32] another NekoDesktop wallpaper instance is already running; "
                    "activating its control panel\n",
                    stderr);
         return false;
@@ -2264,7 +2264,7 @@ void Host::Impl::create_control_window()
     (void)::RegisterClassExW(&wc);
 
     control_hwnd_ = ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kControlWindowClass,
-                                      L"NekoMoteControl", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
+                                      L"NekoDesktopControl", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
                                       wc.hInstance, this);
     if (!control_hwnd_)
         throw std::runtime_error("cannot create Win32 control window");

@@ -1,23 +1,23 @@
 # 运行配置与命令行参考
 
-本文档说明 **NekoDesktop**（`NekoMote.exe`）的便携模式路径自动发现规则、JSON 配置文件结构、全部命令行参数以及桌面/托盘操作方式。
+本文档说明 **NekoDesktop**（`NekoDesktop.exe`）的便携模式路径自动发现规则、JSON 配置文件结构、全部命令行参数以及桌面/托盘操作方式。
 
 ---
 
 ## 1. 便携模式与配置文件路径优先级
 
-`NekoMote.exe` 专为便携式单目录部署设计，启动时按以下顺序解析资源与配置路径：
+`NekoDesktop.exe` 专为便携式单目录部署设计，启动时按以下顺序解析资源与配置路径：
 
 1. **命令行显式参数优先**：若启动时传入 `--config`、`--state` 或 `--assets`，优先使用命令行指定路径。
 2. **同级外置 `assets` 便携模式（默认推荐）**：
-   - 当检测到 `NekoMote.exe` 所在目录存在同级 `assets\` 文件夹（例如 `D:\MFiles\NekoDesktop\assets`）时，自动进入**纯本地便携模式**：
+   - 当检测到 `NekoDesktop.exe` 所在目录存在同级 `assets\` 文件夹时，自动进入**纯本地便携模式**：
      - 资源目录自动设为 `<exe所在目录>\assets`
      - 启动配置文件路径设为 `<exe所在目录>\config\win32.json`（无需预先创建，不存在时自动采用默认 Vulkan + 交互式壁纸参数）
      - 面板状态持久化文件设为 `<exe所在目录>\config\win32.panel.json`（首次切换角色、调整位置或修改设置时自动原子创建）
-3. **系统用户目录回退**：当未传入参数且同级无 `assets\` 时，回退读取 `%APPDATA%\nekomote\win32.json` 与 `%APPDATA%\nekomote\win32.panel.json`；若仍未配置资源路径，则弹出中文提示框引导将 `assets` 放入同级目录。
+3. **系统用户目录回退**：当未传入参数且同级无 `assets\` 时，回退读取 `%APPDATA%\nekomote\win32.json` 与 `%APPDATA%\nekomote\win32.panel.json`；若仍未配置资源路径，则弹出中文提示框引导将 `assets` 放入程序同级目录。
 
 > [!NOTE]
-> **单实例防重开机制**：正常壁纸运行模式下程序持有命名互斥锁 `Local\NekoMoteWin32SingleInstance`。若壁纸已在后台运行，再次双击 `NekoMote.exe` 不会重复启动第二个进程，而是自动向已有实例发送消息展开桌面侧边控制面板。
+> **单实例防重开机制**：正常壁纸运行模式下程序持有命名互斥锁 `Local\NekoDesktopSingleInstance`。若壁纸已在后台运行，再次双击 `NekoDesktop.exe` 不会重复启动第二个进程，而是自动向已有实例发送消息展开桌面侧边控制面板。
 
 ---
 
@@ -30,8 +30,8 @@
 ```json
 {
   "version": 1,
-  "character": "chocola/maid",
-  "background": "bakery_front",
+  "character": "nekopara/chocola/maid",
+  "background": "nekopara/BG_24A",
   "min_fps": 45,
   "fit": true,
   "show_fps": false,
@@ -58,14 +58,14 @@
 | 字段名 | 类型 | 含义 |
 | :--- | :--- | :--- |
 | `version` | `int` | 配置文件版本号（固定为 `1`） |
-| `character` | `string` | 当前选中角色路径（`<分组ID>/<变体ID>`） |
-| `background` | `string` | 当前选中背景 ID（空字符串 `""` 表示无背景） |
+| `character` | `string` | 当前选中角色相对 ID（如 `<大类ID>/<角色分组ID>/<变体ID>`） |
+| `background` | `string` | 当前选中背景相对 ID（空字符串 `""` 表示无背景） |
 | `min_fps` | `int` | 自适应帧率下限（`15 ~ 120`，默认 `45`；日常低负载时自动对齐目标屏幕物理刷新率如 `180 Hz`，拖拽外部窗口或高 GPU 负载时平滑降帧至该下限并保留视线跟随） |
 | `fit` | `bool` | 切换角色时是否自动按屏幕尺寸适配缩放 |
 | `show_fps` | `bool` | 是否在屏幕左上角显示实时 FPS 监测浮层 |
 | `volume` / `mute` | `float` / `bool` | 语音音量（`0.0 ~ 1.0`）与静音开关 |
 | `lock_transform` | `bool` | 锁定角色位置与缩放（锁定后左键拖拽与滚轮不再移动/缩放角色，目光仍跟随） |
-| `debug_log` | `bool` | DeBUG 调试日志开关（默认 `false` 不产生任何日志；开启后将全部运行日志与每 5 秒性能心跳实时写入 `<exe所在目录>\logs\nekomote_YYYYMMDD_HHMMSS.log`，最多保留最近 10 份） |
+| `debug_log` | `bool` | DeBUG 调试日志开关（默认 `false` 不产生任何日志；开启后将全部运行日志与每 5 秒性能心跳实时写入 `<exe所在目录>\logs\nekodesktop_YYYYMMDD_HHMMSS.log`，自动滚动保留最近日志） |
 | `preferred_output` | `string` | 显示壁纸的目标显示器设备名（如 `\\.\DISPLAY1`） |
 | `preferred_gpu` | `string` | 指定 Vulkan 渲染显卡 PCI 选择器（如 `pci:0000:01:00.0`，空串为自动选择） |
 | `origin_x`, `origin_y`, `scale` | `float` | 当前角色手动拖拽/滚轮调整后的中心偏移与缩放倍率 |
@@ -78,13 +78,13 @@
 ```json
 {
   "version": 1,
-  "assets_dir": "E:/SharedAssets/NekoAssets",
+  "assets_dir": "E:/SharedAssets/NekoDesktop-Assets",
   "model_path": "",
   "session_path": "",
   "output": "",
   "backend": "vulkan",
   "input": "interactive",
-  "state_path": "D:/MFiles/NekoDesktop/config/win32.panel.json"
+  "state_path": "./config/win32.panel.json"
 }
 ```
 
@@ -93,7 +93,7 @@
 ## 3. 命令行参数完整参考
 
 ```powershell
-NekoMote.exe [选项]
+NekoDesktop.exe [选项]
 ```
 
 | 参数 | 说明 |
@@ -113,15 +113,15 @@ NekoMote.exe [选项]
 | `--save-config` | 将本次命令行传入的路径与模式校验后保存至 `win32.json` 并退出 |
 | `--frames <N>` | 诊断/基准模式：渲染指定帧数 `N` 后自动退出（自动静音且不写配置） |
 | `--capture <FILE.ppm>` | 配合 `--frames <N>` 在最后一帧导出帧缓冲像素为未压缩 PPM 图像 |
-| `--list-gpus` / `--list-outputs` | 在标准输出打印检测到的物理显卡或显示器列表后退出（GUI 子系统下需通过管道接收输出，例如 `.\NekoMote.exe --list-gpus \| Out-String`） |
+| `--list-gpus` / `--list-outputs` | 在标准输出打印检测到的物理显卡或显示器列表后退出（GUI 子系统下需通过管道接收输出，例如 `.\NekoDesktop.exe --list-gpus \| Out-String`） |
 
 ---
 
 ## 4. 鼠标与托盘交互速查
 
-- **桌面角色交互（未开启“锁定位置”时）**：
+- **桌面角色交互（未开启“锁定人物位置与大小”时）**：
   - **单击角色触摸区（头/脸/身体等）**：触发对应动作与角色语音。
-  - **按住左键满 300ms 后拖动**：自由平移角色位置（松开后自动保存坐标）。
+  - **按住左键拖动**：自由平移角色位置（松开后自动保存坐标）。
   - **在角色身上滚动鼠标滚轮**：以光标为中心无级缩放角色大小。
 - **控制面板拖拽**：
   - 按住左上角浮动小图标拖动可调整按钮位置；单击展开/收起侧边控制栏。

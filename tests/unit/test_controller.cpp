@@ -986,8 +986,8 @@ TEST_CASE("Catalog enforces v<major>.<minor>.x assets_version series and migrate
         .put('x');
     std::ofstream(root / "backgrounds" / "nekopara" / "BG_07A.bc7").put('x');
 
-    // 1. 版本系列不匹配或非 .x 格式（如 v0.9.x、v1.0.x、0.8.0、0.10.0）时拒绝加载并返回明确诊断
-    for (const char* bad_ver : {"v0.8.x", "v0.9.x", "v1.0.x", "0.8.0", "0.10.0"})
+    // 1. 版本系列不匹配或非 .x 格式（如 v0.9.x、v1.0.x、0.8.0、0.10.1）时拒绝加载并返回明确诊断
+    for (const char* bad_ver : {"v0.8.x", "v0.9.x", "v1.0.x", "0.8.0", "0.10.1"})
     {
         {
             std::ofstream f(root / "names.json");

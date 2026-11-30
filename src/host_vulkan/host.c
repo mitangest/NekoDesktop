@@ -534,8 +534,8 @@ int vk_host_c_create_instance(VkHostC* h, const char** extensions, uint32_t ext_
     }
     VkApplicationInfo app = {0};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    app.pApplicationName = "NekoMote";
-    app.pEngineName = "NekoMote";
+    app.pApplicationName = "NekoDesktop";
+    app.pEngineName = "NekoDesktop";
     app.apiVersion = VK_API_VERSION_1_4;
 
     VkDebugUtilsMessengerCreateInfoEXT messenger = {0};

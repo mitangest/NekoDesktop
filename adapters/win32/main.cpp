@@ -131,7 +131,7 @@ int main(int argc, char** argv)
             nekomote::win32::DebugLogManager::instance().shutdown();
         }
         if (has_console)
-            std::cerr << "nekomote_win32: " << error.what() << '\n';
+            std::cerr << "NekoDesktop: " << error.what() << '\n';
         else
             show_startup_error_dialog(error.what());
         return 1;

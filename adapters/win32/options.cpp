@@ -266,15 +266,15 @@ Options parse_options(int argc, char** argv)
 void print_help()
 {
     std::cout
-        << "Usage: nekomote_win32 --assets DIR [options]\n"
-           "       nekomote_win32 --model FILE [--session FILE] [options]\n"
-           "       nekomote_win32 --list-outputs\n\n"
+        << "Usage: NekoDesktop [--assets DIR] [options]\n"
+           "       NekoDesktop --model FILE [--session FILE] [options]\n"
+           "       NekoDesktop --list-outputs | --list-gpus\n\n"
            "  --gpu pci:DDDD:BB:DD.F         select a GPU for this process only\n"
            "  --list-gpus                   list PCI graphics hardware, without assets\n"
            "  --backend vulkan|opengl       graphics backend, default vulkan\n"
            "  --output NAME                 Win32 display name (e.g. \\\\.\\DISPLAY1)\n"
            "  --mode wallpaper|mascot       host presentation mode (default wallpaper)\n"
-           "  --config FILE                 launch configuration (default %APPDATA%\\nekomote\\win32.json)\n"
+           "  --config FILE                 launch configuration (portable ./config/win32.json or %APPDATA%\\nekomote\\win32.json)\n"
            "  --state FILE                  panel state (default CONFIG_STEM.panel.json)\n"
            "  --save-config                 save merged launch settings and exit\n"
            "  --input interactive|passthrough  desktop pointer forwarding, default interactive\n"

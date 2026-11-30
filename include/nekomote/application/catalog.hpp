@@ -9,8 +9,8 @@
 namespace nekomote::application
 {
 
-inline constexpr const char* kEngineVersion = "0.10.0";
-inline constexpr const char* kEngineDisplayVersion = "v0.10.0";
+inline constexpr const char* kEngineVersion = "0.10.1";
+inline constexpr const char* kEngineDisplayVersion = "v0.10.1";
 inline constexpr const char* kCompatibleAssetsVersion = "v0.10.x";
 
 struct VersionSeries

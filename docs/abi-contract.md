@@ -1,4 +1,4 @@
-# C ABI 接口契约规范 (`abi.h` v0.7.0)
+# C ABI 接口契约规范 (`abi.h` v0.10.1)
 
 本文档定义 `include/nekomote/abi.h` 的二进制与源码边界规范。`adapters/win32`、`apps/player`、`apps/preview` 等全部宿主均严格通过该纯 C 接口驱动引擎，确保核心运行时、资源管理与窗口平台完全解耦。
 
@@ -39,9 +39,9 @@
 ```c
 /* 1. 初始化 */
 nekomote_wallpaper* wp = nekomote_wallpaper_create_vk(vk_ctx);
-nekomote_wallpaper_set_config_path(wp, "D:/MFiles/NekoDesktop/config/win32.panel.json");
+nekomote_wallpaper_set_config_path(wp, "./config/win32.panel.json");
 nekomote_wallpaper_set_output_size(wp, width, height);
-nekomote_wallpaper_set_assets_dir(wp, "D:/MFiles/NekoDesktop/assets");
+nekomote_wallpaper_set_assets_dir(wp, "./assets");
 nekomote_wallpaper_set_exit_enabled(wp, 1);
 nekomote_wallpaper_load_initial(wp);
 
